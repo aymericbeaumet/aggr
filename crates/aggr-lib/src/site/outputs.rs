@@ -889,6 +889,16 @@ pub fn item_json(
         });
     }
 
+    let preview_json = item.preview.as_ref().map(|preview| {
+        serde_json::json!({
+            "url": preview.url,
+            "width": preview.width,
+            "height": preview.height,
+            "alt": preview.alt,
+            "color": preview.color,
+        })
+    });
+
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "@context": "https://schema.org",
         "@type": ["WebPage", "ArchiveComponent"],
@@ -914,7 +924,7 @@ pub fn item_json(
         "authors": item.authors,
         "summary": item.summary,
         "description": item.excerpt,
-        "preview": item.preview,
+        "preview": preview_json,
         "word_count": item.word_count,
         "reading_minutes": item.reading_minutes,
         "git": git,
@@ -980,13 +990,14 @@ pub fn text_item(item: &ItemCtx) -> String {
 }
 
 pub fn rst_item(item: &ItemCtx) -> String {
-    let title = &item.title;
+    rst_from_text(&item.title, &text_item(item))
+}
+
+pub(super) fn rst_from_text(title: &str, text: &str) -> String {
     let underline = "=".repeat(title.chars().count().max(1));
     format!(
         "{title}\n{underline}\n\n{}",
-        text_item(item)
-            .split_once("\n\n")
-            .map_or("", |(_, body)| body)
+        text.split_once("\n\n").map_or("", |(_, body)| body)
     )
 }
 

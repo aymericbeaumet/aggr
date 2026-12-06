@@ -27,7 +27,8 @@ link is the thread. Lobsters and other recorded counts stay visible.
 
 ## Sharing a passage
 
-Selecting text inside an article offers a **Share** action above the selection. The link it copies
+Selecting text inside an article offers a **Share** action near the selection (clearing sticky
+headers, and placed below the selection on touch screens to avoid native copy callouts). The link it copies
 carries the selected word range in its fragment (`#selection=…`), so whoever opens it lands on the
 article with the same words selected. Selecting is ephemeral: the address bar is never rewritten
 while you select, so a shared link you arrived through stays shareable as it is, and only the link

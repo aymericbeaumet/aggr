@@ -103,12 +103,14 @@ async fn fetch(
     let headers = Vec::new();
     let cached = cache.load(url, &headers)?;
     let provider = url.origin().ascii_serialization();
-    let mut providers = PROVIDERS.lock().await;
-    if providers
-        .get(&provider)
-        .is_some_and(|until| *until > tokio::time::Instant::now())
     {
-        return cached.context("public archive provider is backed off");
+        let providers = PROVIDERS.lock().await;
+        if providers
+            .get(&provider)
+            .is_some_and(|until| *until > tokio::time::Instant::now())
+        {
+            return cached.context("public archive provider is backed off");
+        }
     }
     let request = client.get(http::Request {
         url,
@@ -124,14 +126,14 @@ async fn fetch(
             cached.context("archive returned 304 without a cached copy")
         }
         Ok(Err(error)) => {
-            providers.insert(
+            PROVIDERS.lock().await.insert(
                 provider,
                 tokio::time::Instant::now() + Duration::from_secs(900),
             );
             cached.ok_or(error)
         }
         Err(_) => {
-            providers.insert(
+            PROVIDERS.lock().await.insert(
                 provider,
                 tokio::time::Instant::now() + Duration::from_secs(900),
             );

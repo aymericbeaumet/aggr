@@ -153,6 +153,7 @@ describe('activation', () => {
     const waited: Promise<unknown>[] = [];
     handlers.activate({ waitUntil: (promise) => waited.push(promise) });
     await Promise.all(waited);
+    await ctx.state.configurationTask;
     expect(preloadEnabled()).toBe(true);
     expect(claims()).toBe(1);
     const names = await storage.keys();
@@ -174,6 +175,7 @@ describe('activation', () => {
     const waited: Promise<unknown>[] = [];
     handlers.activate({ waitUntil: (promise) => waited.push(promise) });
     await Promise.all(waited);
+    await ctx.state.configurationTask;
     expect(ctx.state.configurationCount).toBe(1);
     await expect((await storage.open(ctx.names.offlineSettings)).match(`${scope}__offline_count`)).resolves.toBeTruthy();
   });
@@ -208,6 +210,32 @@ describe('activation', () => {
     const installs: Promise<unknown>[] = [];
     lifecycle(ctx).install({ waitUntil: (promise) => installs.push(promise) });
     await expect(Promise.all(installs)).resolves.toBeDefined();
+  });
+
+  it('activates without waiting for offline downloads and sweeps stale pagefind assets', async () => {
+    const { ctx, storage, state } = harness({ config: { offline_count: 1 } });
+    const oldVersion = 'b'.repeat(64);
+    const currentVersion = ctx.config.search_manifest.version;
+    const assets = await storage.open(ctx.names.assets);
+    await assets.put(`${scope}pagefind/${oldVersion}/pagefind.js`, new Response('old'));
+    await assets.put(`${scope}pagefind/${currentVersion}/pagefind.js`, new Response('current'));
+    await assets.put(`${scope}assets/images/${'1'.repeat(40)}.webp`, new Response('image'));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    state.network = async (url) => {
+      await gate;
+      return new Response(url);
+    };
+    const waited: Promise<unknown>[] = [];
+    lifecycle(ctx).activate({ waitUntil: (promise) => waited.push(promise) });
+    const settled = await Promise.race([Promise.all(waited).then(() => true), tick().then(() => false)]);
+    expect(settled).toBe(true);
+    const remaining = (await assets.keys()).map((key) => key.url);
+    expect(remaining).not.toContain(`${scope}pagefind/${oldVersion}/pagefind.js`);
+    expect(remaining).toContain(`${scope}pagefind/${currentVersion}/pagefind.js`);
+    expect(remaining).toContain(`${scope}assets/images/${'1'.repeat(40)}.webp`);
+    release();
+    await ctx.state.configurationTask;
   });
 });
 

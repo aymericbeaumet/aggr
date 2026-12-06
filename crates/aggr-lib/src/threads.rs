@@ -5,9 +5,13 @@
 //! the normal article extraction path in charge.
 //! X threads use a separate public HTML adapter; Bluesky uses AT Protocol.
 
+mod bsky;
 mod embeds;
+mod reddit;
 mod x;
+pub use bsky::expand as expand_bsky;
 pub use embeds::{expand_embedded_x, format_archived_x_embeds};
+pub use reddit::expand as expand_reddit;
 pub use x::canonical_url as canonical_x_url;
 pub use x::expand as expand_x;
 

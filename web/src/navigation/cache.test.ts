@@ -75,4 +75,26 @@ describe('PageCache', () => {
     await cache.load('a').page;
     expect(ready).toEqual(['a']);
   });
+
+  it('serves a seeded initial page without fetching until it expires', async () => {
+    let now = 0;
+    let requests = 0;
+    const cache = new PageCache(
+      async (key) => {
+        requests += 1;
+        return page(key);
+      },
+      { lifetime: 1000, now: () => now },
+    );
+    const extracted = { model: { path: '' } as never, bodyHtml: '<p>SSR</p>' };
+    cache.seed('home', 'home', extracted);
+    const hit = cache.load('home');
+    expect(hit.ready).toBe(true);
+    expect(hit.extracted).toBe(extracted);
+    expect(requests).toBe(0);
+    now = 1000;
+    const refreshed = cache.load('home');
+    await refreshed.page;
+    expect(requests).toBe(1);
+  });
 });

@@ -28,14 +28,30 @@ export function isClientRow(value: unknown): value is ClientRow {
   return Array.isArray(metadata.feed_sources) && Array.isArray(metadata.discussions);
 }
 
+const utf8 = new TextDecoder();
+
+function nibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 97 && code <= 102) return code - 87;
+  if (code >= 65 && code <= 70) return code - 55;
+  return -1;
+}
+
 function decode(result: PagefindResult): ClientRow | null {
   try {
     const hex = result.meta?.aggr_display || '';
-    if (!/^(?:[0-9a-f]{2})+$/i.test(hex)) return null;
-    const bytes = Uint8Array.from(hex.match(/../g) || [], (part) => Number.parseInt(part, 16));
-    const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const length = hex.length;
+    if (!length || (length & 1) !== 0) return null;
+    const bytes = new Uint8Array(length >>> 1);
+    for (let i = 0, out = 0; i < length; i += 2, out += 1) {
+      const hi = nibble(hex.charCodeAt(i));
+      const lo = nibble(hex.charCodeAt(i + 1));
+      if (hi < 0 || lo < 0) return null;
+      bytes[out] = (hi << 4) | lo;
+    }
+    const value: unknown = JSON.parse(utf8.decode(bytes));
     return isClientRow(value) ? value : null;
-  } catch (error) {
+  } catch {
     return null;
   }
 }

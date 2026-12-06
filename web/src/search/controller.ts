@@ -143,16 +143,20 @@ async function loadCatalog(refresh = false): Promise<Index | undefined> {
   const engine = session ?? sessionFor();
   const token = ++catalogGeneration;
   const index = await engine.load(refresh);
-  if (!search.attached || token !== catalogGeneration) return undefined;
-  catalog = index.manifest;
-  if (!edited && search.active) {
-    const readable = readableQuery(search.text, catalog.facets);
-    if (readable !== search.text) {
-      search.text = readable;
-      search.cursor = readable.length;
+  if (!search.attached) return undefined;
+  // A concurrent focus() call can bump catalogGeneration while run() is awaiting the same index;
+  // still return `index` so run() completes instead of stranding the UI in "Searching…".
+  if (token === catalogGeneration) {
+    catalog = index.manifest;
+    if (!edited && search.active) {
+      const readable = readableQuery(search.text, catalog.facets);
+      if (readable !== search.text) {
+        search.text = readable;
+        search.cursor = readable.length;
+      }
     }
+    suggest();
   }
-  suggest();
   return index;
 }
 
@@ -256,19 +260,19 @@ async function run(keepRows = false, refresh = false): Promise<void> {
     });
     const results: ResultPage = { rows, total: outcome.total, page: outcome.page, pages: outcome.pages, size: outcome.size };
     show(results);
-    search.busy = false;
     syncLocation();
     remember(results);
   } catch (failure) {
     if (token !== search.generation) return;
     hideResults();
-    search.busy = false;
     search.error =
       failure instanceof QueryError
         ? failure.message
         : navigator.onLine
           ? 'Search is unavailable right now. Try again in a moment.'
           : 'Offline search is unavailable until the complete index is saved.';
+  } finally {
+    if (token === search.generation) search.busy = false;
   }
 }
 

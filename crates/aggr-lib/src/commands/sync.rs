@@ -25,6 +25,15 @@ pub async fn run(project: &Project, args: &SyncArgs) -> Result<Option<Resolution
     result
 }
 
+/// Used by `aggr build` so cache eviction waits until site rendering finishes, preserving
+/// `prepared-markdown-v1` and `budget-v1` across the sync-to-render handoff.
+pub(super) async fn run_without_cache_trim(
+    project: &Project,
+    args: &SyncArgs,
+) -> Result<Option<ResolutionSet>> {
+    run_sync(project, args).await
+}
+
 async fn run_sync(project: &Project, args: &SyncArgs) -> Result<Option<ResolutionSet>> {
     let worktree = project.worktree()?;
     if !args.fetch.dry_run {

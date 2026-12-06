@@ -102,5 +102,11 @@ describe('index updates', () => {
       [ctx.names.offlineSearchPrefix + version, ctx.names.offlineSearchPrefix + next].sort(),
     );
     expect(await completeSearch(ctx, nextManifest)).toBe(true);
+    // Once steady state is reached on the new version, the predecessor index is reclaimed.
+    await configureOfflineSearch(ctx, true);
+    const steadyNames = await storage.keys();
+    expect(steadyNames.filter((name) => name.startsWith(ctx.names.offlineSearchPrefix))).toEqual([
+      ctx.names.offlineSearchPrefix + next,
+    ]);
   });
 });

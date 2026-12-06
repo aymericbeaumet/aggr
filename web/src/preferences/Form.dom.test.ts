@@ -222,4 +222,11 @@ describe('Form', () => {
     flushSync();
     expect(control<HTMLSelectElement>('theme').value).toBe('dark');
   });
+
+  it('focuses the import review heading when an import opens', () => {
+    open();
+    preferences.review({ theme: 'dark' });
+    flushSync();
+    expect(document.activeElement?.id).toBe('preferences-import-heading');
+  });
 });

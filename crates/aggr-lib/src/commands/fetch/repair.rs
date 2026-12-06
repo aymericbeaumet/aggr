@@ -36,14 +36,27 @@ struct ReprocessedBody {
 /// Apply changed extraction rules to complete retained HTML before fetching. Source membership
 /// and dedupe keys cannot enumerate the archive: sources may be retired or renamed, and retained
 /// paths can share a key. Receipts are disposable and never become archive metadata.
+#[cfg(test)]
 pub(super) fn reprocess_stored_bodies(
     store: &Store,
     args: &FetchArgs,
     store_root: &Path,
     cache_root: &Path,
 ) -> Result<usize> {
-    reprocess_stored_bodies_with(
+    let mut items = store.items()?;
+    reprocess_stored_bodies_in_place(store, &mut items, args, store_root, cache_root)
+}
+
+pub(super) fn reprocess_stored_bodies_in_place(
+    store: &Store,
+    items: &mut [Item],
+    args: &FetchArgs,
+    store_root: &Path,
+    cache_root: &Path,
+) -> Result<usize> {
+    reprocess_stored_bodies_with_items(
         store,
+        items,
         args,
         store_root,
         cache_root,
@@ -62,8 +75,24 @@ fn derive_stored_body(existing: &Item, html: &str) -> (String, Vec<String>) {
     )
 }
 
+#[cfg(test)]
 fn reprocess_stored_bodies_with(
     store: &Store,
+    args: &FetchArgs,
+    store_root: &Path,
+    cache_root: &Path,
+    generation: &str,
+    derive: impl Fn(&Item, &str) -> (String, Vec<String>) + Sync,
+) -> Result<usize> {
+    let mut items = store.items()?;
+    reprocess_stored_bodies_with_items(
+        store, &mut items, args, store_root, cache_root, generation, derive,
+    )
+}
+
+fn reprocess_stored_bodies_with_items(
+    store: &Store,
+    items: &mut [Item],
     args: &FetchArgs,
     store_root: &Path,
     cache_root: &Path,
@@ -86,11 +115,10 @@ fn reprocess_stored_bodies_with(
             generation: generation.into(),
             inputs: BTreeMap::new(),
         };
-        let items = store.items()?;
         // Re-deriving a body is pure CPU and every item is independent, so the archive is worked
         // through on the shared pool. Applying stays on this thread in archive order: the
         // transaction and the bytes written never depend on how the work was scheduled.
-        let derived = crate::site::parallel::map(&items, |existing| {
+        let derived = crate::site::parallel::map(items, |existing| {
             if existing.front.html_truncated {
                 return Ok(None);
             }
@@ -128,7 +156,7 @@ fn reprocess_stored_bodies_with(
                 changed: Some((body, labels)),
             }))
         })?;
-        for (existing, derived) in items.into_iter().zip(derived) {
+        for (existing, derived) in items.iter_mut().zip(derived) {
             let Some(derived) = derived else {
                 continue;
             };
@@ -137,9 +165,15 @@ fn reprocess_stored_bodies_with(
                 continue;
             };
             let path = existing.path.clone();
-            let mut existing = existing;
-            existing.front.labels = labels;
-            let planned = Planned::from_existing(Item { body, ..existing }, &path)?;
+            let mut updated = existing.clone();
+            updated.front.labels = labels.clone();
+            let planned = Planned::from_existing(
+                Item {
+                    body: body.clone(),
+                    ..updated
+                },
+                &path,
+            )?;
             transaction.track_item(&planned, &RawItem::default())?;
             store.write_item(NewItem {
                 dir: &planned.dir,
@@ -150,6 +184,8 @@ fn reprocess_stored_bodies_with(
                 preview: None,
                 images: &[],
             })?;
+            existing.body = body;
+            existing.front.labels = labels;
             log::debug!("re-derived the stored body for {path}");
             rewritten += 1;
         }
@@ -638,6 +674,7 @@ impl CaptureRetries {
         let Ok(metadata) = std::fs::metadata(&path) else {
             return true;
         };
+        crate::cache::mark_used(&path);
         let attempts = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok())
@@ -657,7 +694,9 @@ impl CaptureRetries {
             .and_then(|text| text.trim().parse::<u32>().ok())
             .unwrap_or(0);
         let _ = std::fs::create_dir_all(&self.root);
-        let _ = std::fs::write(path, format!("{}\n", attempts + 1));
+        if std::fs::write(&path, format!("{}\n", attempts + 1)).is_ok() {
+            crate::cache::mark_used(&path);
+        }
     }
 
     pub(super) fn succeeded(&self, link: &str) {
@@ -692,8 +731,10 @@ pub(super) async fn repair_feed_captures(
     };
     let retries = CaptureRetries::new(context.cache_dir);
     // An explicit refresh asks for another attempt now. A normal run still waits a day.
+    // Archive paths sort oldest-first, so walk backwards to spend the retry cap on newest items.
     let due = items
         .iter()
+        .rev()
         .filter(|(_, raw)| context.options.refresh || retries.due(&raw.link))
         .take(MAX_CAPTURE_RETRIES_PER_RUN)
         .cloned()

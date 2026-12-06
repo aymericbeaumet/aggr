@@ -366,7 +366,9 @@ fn render_implementation_sources() -> &'static [(&'static str, &'static str, &'s
         source!("render", "site/render.rs"),
         source!("video", "site/video.rs"),
         source!("threads", "threads.rs"),
+        source!("thread-bsky", "threads/bsky.rs"),
         source!("thread-embeds", "threads/embeds.rs"),
+        source!("thread-reddit", "threads/reddit.rs"),
         source!("thread-x", "threads/x.rs"),
     ]
 }
@@ -439,7 +441,8 @@ pub struct BudgetReceipt {
 /// this is here to avoid.
 pub fn budget_allowance(cache_root: &Path, limit: u64) -> Option<u64> {
     let path = Namespace::Budget.dir(cache_root).join("allowance.json");
-    let receipt: BudgetReceipt = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let receipt: BudgetReceipt = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    mark_used(&path);
     if receipt.limit != limit {
         return None;
     }
@@ -450,10 +453,13 @@ pub fn budget_allowance(cache_root: &Path, limit: u64) -> Option<u64> {
 pub fn store_budget_allowance(cache_root: &Path, receipt: &BudgetReceipt) -> Result<()> {
     let root = Namespace::Budget.dir(cache_root);
     std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    let path = root.join("allowance.json");
     write(
-        &root.join("allowance.json"),
+        &path,
         &serde_json::to_vec(receipt).context("serialising the budget receipt")?,
-    )
+    )?;
+    mark_used(&path);
+    Ok(())
 }
 
 /// Reuse the published output only while its generation and complete file inventory match.
@@ -983,6 +989,11 @@ fn sweep_at(
     report.extractor_versions_removed = remove_stale_directories(
         &articles.join("extracted"),
         extractor_fingerprint(),
+        &mut report.failures,
+    )?;
+    let _ = remove_stale_directories(
+        &Namespace::PreparedMarkdown.dir(cache_root),
+        prepared_markdown_fingerprint(),
         &mut report.failures,
     )?;
     if let Some(current) = image_generation {

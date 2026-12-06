@@ -113,7 +113,7 @@ export class Badges {
     } catch {
       previous = null;
     }
-    fresh.pending = detect(urls, previous, fresh.pending);
+    fresh.pending = detect(urls, previous, fresh.pending).slice(0, 200);
     if (urls[0]) write(this.store, lastSeenKey(pathname), urls[0]);
     this.persist();
     this.show();
@@ -146,7 +146,7 @@ export class Badges {
     if (!(icon instanceof HTMLLinkElement)) return;
     this.originalIcon ||= icon.href;
     if (!badged) {
-      icon.href = this.originalIcon;
+      if (icon.href !== this.originalIcon) icon.href = this.originalIcon;
       return;
     }
     if (this.badgeIcon) {

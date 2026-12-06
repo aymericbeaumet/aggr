@@ -1,5 +1,5 @@
 import { flushSync, hydrate, unmount } from 'svelte';
-import { extract } from '../model/extract';
+import type { ClientPage } from '@aggr-model/ClientPage';
 import { readModel } from '../model/page';
 import { navigation } from '../navigation';
 import { installFrameFocus } from '../media/frame-focus';
@@ -21,21 +21,23 @@ import { pageArrived, startReader } from './reader';
 
 const persistent = new WeakMap<Document, () => void>();
 
-/** Hydrate the rendered tree without replacing its root or article nodes. */
-export function mountApp(doc: Document = document): Shown | null {
-  const extracted = extract(doc);
+/** Hydrate the rendered tree without replacing its root or serializing SSR article nodes. */
+export function mountApp(doc: Document = document, initialModel?: ClientPage): Shown | null {
+  const model = initialModel ?? readModel(doc.getElementById('aggr-page')?.textContent);
   const existing = doc.getElementById('app');
-  if (!extracted || !existing) return null;
+  if (!model || !existing) return null;
   persistent.get(doc)?.();
-  const { model, bodyHtml } = extracted;
   page.root = new URL(model.base, doc.baseURI).href;
-  const shown: Shown = { model, bodyHtml, href: doc.location.href };
+  // Svelte 5's `createRawSnippet` preserves SSR `[data-article-body]` nodes during hydration
+  // without re-rendering, so avoid reading `.innerHTML` on startup.
+  const shown: Shown = { model, bodyHtml: '', bodyNode: null, href: doc.location.href };
   page.show(shown);
   const app = hydrate(App, {
     target: existing,
     props: {
       get page() { return page.model ?? model; },
-      get bodyHtml() { return page.bodyHtml; },
+      get bodyHtml() { return page.bodyNode ? '' : page.bodyHtml; },
+      get bodyNode() { return page.bodyNode; },
     },
   });
   persistent.set(doc, () => { void unmount(app); });
@@ -60,7 +62,7 @@ export function boot(): void {
   safely('preferences', () => loadPreferences());
   safely('clock', () => startClock());
   safely('selection', () => selection.configure(root.pathname, sessionStorage));
-  if (!mountApp()) return;
+  if (!mountApp(document, model)) return;
   safely('platform', markPlatform);
   safely('shift-hover', installShiftHover);
   safely('tap-feedback', installTapFeedback);

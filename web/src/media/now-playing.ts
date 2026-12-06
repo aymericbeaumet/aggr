@@ -1,5 +1,6 @@
 import { createPlayback, type Playback, type PlaybackState } from './audio';
 import { duration, endsAt } from './timing';
+import { publishNowPlaying, registerNowPlayingDriver } from '../state/now-playing.svelte';
 
 /**
  * One recording at a time, kept outside the page so in-app navigation cannot take it with the
@@ -68,6 +69,7 @@ const HOST_ID = 'now-playing-audio';
 const PARK_ID = 'now-playing-park';
 const PICTURE_ID = 'now-playing-picture';
 const RESUME_PREFIX = 'aggr:listen:';
+const RESUME_LIMIT = 64;
 const DOCK_SPEEDS = [1, 1.25, 1.5, 1.75, 2];
 const GLIDE_MS = 280;
 
@@ -353,6 +355,7 @@ function publish(): void {
   const slot = live;
   if (slot?.snapshot && slot.snapshot.phase !== 'idle') syncMediaSession(slot);
   const next = playing();
+  publishNowPlaying(next);
   for (const listener of listeners) listener(next);
 }
 
@@ -482,13 +485,35 @@ function remember(slot: Slot, force: boolean): void {
   const src = slot.episode.src;
   const time = positionOf(slot);
   if (!src || !Number.isFinite(time) || slot.snapshot?.phase === 'idle') return;
+  const store = storage();
+  if (!store) return;
+  if (slot.snapshot?.phase === 'ended') {
+    try {
+      store.removeItem(RESUME_PREFIX + src);
+    } catch {
+      /* storage blocked */
+    }
+    return;
+  }
   // A tick at the start must not erase a position saved on an earlier visit.
   if (!force && time < 1) return;
   const now = Date.now();
   if (!force && now - slot.savedAt < 1000) return;
   slot.savedAt = now;
   try {
-    storage()?.setItem(RESUME_PREFIX + src, String(time));
+    const key = RESUME_PREFIX + src;
+    if (store.getItem(key) === null) {
+      const existing: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const name = store.key(i);
+        if (name && name.startsWith(RESUME_PREFIX)) existing.push(name);
+      }
+      while (existing.length >= RESUME_LIMIT) {
+        const drop = existing.shift();
+        if (drop) store.removeItem(drop);
+      }
+    }
+    store.setItem(key, String(time));
   } catch {
     /* storage blocked */
   }
@@ -1204,3 +1229,16 @@ export function resetPlayback(): void {
   clearMediaSession();
   publish();
 }
+
+registerNowPlayingDriver({
+  cardInView,
+  watchOnScreen,
+  placeVisual,
+  togglePlayback,
+  skipPlayback,
+  seekPlayback,
+  mutePlayback,
+  volumePlayback,
+  cycleSpeed,
+  dismiss,
+});

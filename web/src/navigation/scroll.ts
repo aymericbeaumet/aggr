@@ -7,10 +7,19 @@ export class ScrollMemory {
   private readonly scrolls = new Map<string, number>();
   private readonly places = new Map<string, number>();
 
-  constructor(readonly placeLimit = 50) {}
+  constructor(
+    readonly placeLimit = 50,
+    readonly scrollLimit = 200,
+  ) {}
 
   remember(entry: string, y: number): void {
+    this.scrolls.delete(entry);
     this.scrolls.set(entry, y);
+    while (this.scrolls.size > this.scrollLimit) {
+      const first = this.scrolls.keys().next();
+      if (first.done) break;
+      this.scrolls.delete(first.value);
+    }
   }
 
   recall(entry: string): number | undefined {

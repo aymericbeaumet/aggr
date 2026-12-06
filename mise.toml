@@ -1,4 +1,4 @@
-min_version = "2026.10.17"
+min_version = "2026.11.14"
 
 [settings]
 lockfile = true
@@ -16,34 +16,35 @@ run_auto_install = false
 [tools]
 "github:jdx/jactionlint" = "2.6.0"
 shellcheck = "0.11.0"
-"aqua:EmbarkStudios/cargo-deny" = { version = "0.22.0", os = ["linux", "windows", "macos/arm64"] }
-"cargo:cargo-deny" = { version = "0.22.0", os = ["macos/x64"] }
+jq = { version = "1.8.2", os = ["linux", "macos"] }
+"aqua:EmbarkStudios/cargo-deny" = { version = "0.22.1", os = ["linux", "windows", "macos/arm64"] }
+"cargo:cargo-deny" = { version = "0.22.1", os = ["macos/x64"] }
 cmake = "4.5.1"
 ninja = "1.13.2"
 rust = { version = "1.100.0", profile = "default" }
 
 # Keep the browser and driver on the same checksum-pinned Chrome for Testing release.
 [tools."http:chromedriver"]
-version = "158.0.8127.36"
+version = "158.0.8127.88"
 os = ["linux/x64", "linux/arm64", "macos", "windows/x64"]
 
 [tools."http:chromedriver".platforms]
-linux-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux-arm64/chromedriver-linux-arm64.zip", checksum = "sha256:cbb268390b87b79ad8543364bbf5cc851b1403a2ce76c2636dfc2fbe8e196b7d", bin_path = "chromedriver-linux-arm64" }
-linux-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux64/chromedriver-linux64.zip", checksum = "sha256:d20e70d69d68c5c983e2526452ed0779fd65dc4ade5d6741f1bb3d0d82754d3a", bin_path = "chromedriver-linux64" }
-macos-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-arm64/chromedriver-mac-arm64.zip", checksum = "sha256:e44347354ea6a7b666e4ef03803974e1344f78ce9c4466acd896ea6af53136e8", bin_path = "chromedriver-mac-arm64" }
-macos-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-x64/chromedriver-mac-x64.zip", checksum = "sha256:707e35dcfc37c73305ceea27b8a3dba357b3f663562790975962293ad37efe1d", bin_path = "chromedriver-mac-x64" }
-windows-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/win64/chromedriver-win64.zip", checksum = "sha256:ed65348ea2ffce89a0e747f5d20b31c521b59364269d6b2d3a6635872db53017", bin_path = "chromedriver-win64" }
+linux-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux-arm64/chromedriver-linux-arm64.zip", checksum = "sha256:bfcf7b1276b47526ad01dde04c2768d818e7c2bdee383251df12b92d7dd03d24", bin_path = "chromedriver-linux-arm64" }
+linux-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux64/chromedriver-linux64.zip", checksum = "sha256:afabc2d0f866af4d9e209389f930ce34b5f2d365fb1b6c83874845cc123b0e2e", bin_path = "chromedriver-linux64" }
+macos-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-arm64/chromedriver-mac-arm64.zip", checksum = "sha256:7f9653f99ff26c4649dd7dc771c0c5a28248d836dd8bae6e71227b3d35cfd642", bin_path = "chromedriver-mac-arm64" }
+macos-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-x64/chromedriver-mac-x64.zip", checksum = "sha256:593dedcdbf2efd7f28e4b3348879c4fb9c6bc03b64f66cc6ae941709ee632803", bin_path = "chromedriver-mac-x64" }
+windows-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/win64/chromedriver-win64.zip", checksum = "sha256:a30e558b518cb1cfb5983edf14de0b6ab613f26f2a2fe1bdf3f6dee123e1b0e4", bin_path = "chromedriver-win64" }
 
 [tools."http:chrome-for-testing"]
-version = "158.0.8127.36"
+version = "158.0.8127.88"
 os = ["linux/x64", "linux/arm64", "macos", "windows/x64"]
 
 [tools."http:chrome-for-testing".platforms]
-linux-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux-arm64/chrome-linux-arm64.zip", checksum = "sha256:f811b64a50cbc73f94fda7b3f3b3bf62be5d9409b3207e6ead9b61e6706afffe", bin_path = "chrome-linux-arm64" }
-linux-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux64/chrome-linux64.zip", checksum = "sha256:dba9cc838e1ce269c33ea68170881127bd15d078fc3ca5891c90802819a4d7c7", bin_path = "chrome-linux64" }
-macos-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-arm64/chrome-mac-arm64.zip", checksum = "sha256:b86d3b393def1f87d369b022abff0a51acb015d6fcb79ddfd1c379c9d72fbbe2", bin_path = "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS" }
-macos-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-x64/chrome-mac-x64.zip", checksum = "sha256:1390e9b1386a1fd8ec2c4940b9ff59cbbda71b896b85182d7efbd73c58213802", bin_path = "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS" }
-windows-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/win64/chrome-win64.zip", checksum = "sha256:6a8ad290952cc612c7777ffb3eb62f345539a2a1a8d440cfac190c6d36b34d2c", bin_path = "chrome-win64" }
+linux-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux-arm64/chrome-linux-arm64.zip", checksum = "sha256:91669b5de79af808d498037dd974e4b09461776a1b5240b3bb656abd17e5d3ab", bin_path = "chrome-linux-arm64" }
+linux-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/linux64/chrome-linux64.zip", checksum = "sha256:59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e", bin_path = "chrome-linux64" }
+macos-arm64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-arm64/chrome-mac-arm64.zip", checksum = "sha256:6caf16b007aafaf6d4a4db252262be8ebbf0d91a2af005257e388996dbe463d6", bin_path = "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS" }
+macos-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/mac-x64/chrome-mac-x64.zip", checksum = "sha256:4529a2bdbea10cf69f79b8b0ff43a5a23e8dc8b033da85cbe873afb81855579a", bin_path = "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS" }
+windows-x64 = { url = "https://storage.googleapis.com/chrome-for-testing-public/{{ version }}/win64/chrome-win64.zip", checksum = "sha256:fda73ca9ffc7f02c5c85165cb472152540a76a7cecd8ec11314ea781e4454109", bin_path = "chrome-win64" }
 
 # BoringSSL's x64 assembly build needs NASM on Windows.
 [tools."http:nasm"]
@@ -70,7 +71,17 @@ depends = ["check"]
 
 [tasks.setup]
 description = "Install only this project's pinned native tools"
-run = ["mise install --locked rust cmake ninja", "mise exec rust cmake ninja -- cargo run --locked -p aggr-tools -- setup"]
+run = [
+  """
+  {%- set config = read_toml(path='mise.toml') -%}
+  {%- set platform = os() ~ '/' ~ arch() -%}
+  "{{ mise_bin }}" install --locked
+  {%- for name, tool in config.tools -%}
+    {%- if tool.os is undefined or os() in tool.os or platform in tool.os %} {{ name }}{% endif -%}
+  {%- endfor %}
+  """,
+  '"{{ mise_bin }}" exec rust -- cargo fetch --locked',
+]
 
 [tasks.build]
 description = "Build the CLI and embedded reader"
@@ -155,18 +166,6 @@ run = "cargo test --locked --test browser -- --ignored"
 description = "Check the installable CLI's commands"
 run = "cargo run --locked -p aggr-tools -- verify-release"
 
-[tasks.package]
-description = "Prepare and verify the publishable crates"
-run = "cargo run --locked -p aggr-tools -- package"
-
-[tasks.publish]
-description = "Publish missing crate versions in dependency order"
-run = "cargo run --locked -p aggr-tools -- publish"
-
-[tasks.publish-test]
-description = "Test publication without uploading"
-run = "cargo test --locked -p aggr-tools distribution::tests"
-
 [tasks.homebrew]
 description = "Prepare or publish a release formula"
 run = "cargo run --locked -p aggr-tools -- homebrew"
@@ -177,7 +176,8 @@ run = "cargo test --locked -p aggr-tools distribution::tests"
 
 [tasks.msrv]
 description = "Build with the declared minimum Rust version"
-run = "cargo run --locked -p aggr-tools -- msrv"
+tools.rust = "1.98.0"
+run = "cargo build --locked"
 
 [tasks.clean]
 description = "Remove Cargo build artifacts"

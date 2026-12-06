@@ -197,13 +197,15 @@ async fn prepare(config_path: &Path, clean: bool) -> Result<(Project, Option<sup
 }
 
 async fn run_worker(config_path: &Path, args: &DevArgs) -> Result<()> {
-    let (project, cleanup) = prepare(config_path, args.clean).await?;
+    let clean = args.clean && !restarted();
+    let (project, cleanup) = prepare(config_path, clean).await?;
     let persistent = project.dev_cache_dir()?;
     let ownership = std::sync::Arc::new(DevLock::acquire(&persistent, &project.config_path)?);
     if let Some(cleanup) = cleanup {
+        let _repo_lock = project.lock("clean")?;
         cleanup.execute(false)?;
     }
-    let project = if args.clean {
+    let project = if clean {
         Project::load_offline(config_path).await?
     } else {
         project

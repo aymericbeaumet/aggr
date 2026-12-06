@@ -90,24 +90,16 @@ pub(super) fn thumbnail(bytes: &[u8], alt: Option<String>) -> Result<super::Thum
     )
     .context("PDF renderer returned an invalid bitmap")?;
     let image = DynamicImage::ImageRgba8(image);
-    let rgb = image.to_rgb8();
-    let mut output = Vec::new();
-    image::codecs::webp::WebPEncoder::new_lossless(&mut output)
-        .encode(
-            &rgb,
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .context("encoding PDF preview")?;
-    if output.len() > super::MAX_BYTES {
+    let encoded =
+        crate::media::compact::progressive_image(&image, 85).context("encoding PDF preview")?;
+    if encoded.bytes.len() > super::MAX_BYTES {
         bail!("encoded PDF preview exceeds size limit");
     }
     Ok(super::Thumbnail {
-        bytes: output,
-        extension: "webp",
-        width: rgb.width(),
-        height: rgb.height(),
+        bytes: encoded.bytes,
+        extension: encoded.extension,
+        width: encoded.decoded.width(),
+        height: encoded.decoded.height(),
         alt: super::clean_alt(alt.as_deref()),
         color: super::dominant_color(&image),
     })
@@ -179,6 +171,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!((preview.width, preview.height), (128, 256));
+        assert_eq!(preview.extension, "jpg");
+        assert!(crate::media::compact::is_progressive_jpeg(&preview.bytes));
         assert_eq!(preview.alt.as_deref(), Some("Paper preview"));
         assert!(preview.bytes.len() < super::super::MAX_BYTES);
         let image = image::load_from_memory(&preview.bytes).unwrap().to_rgb8();

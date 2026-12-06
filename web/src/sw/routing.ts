@@ -10,15 +10,26 @@ export type Route = 'page' | 'asset' | 'mutable';
 
 export type RequestLike = Pick<Request, 'method' | 'url' | 'mode' | 'headers'>;
 
+const MAX_RUNTIME_ASSET_BYTES = 4 * 1024 * 1024;
+
 /** Which strategy answers a request, or `null` for one the worker leaves to the browser. */
 export function classify(request: RequestLike, origin: string, scopePath: string): Route | null {
   if (request.method !== 'GET') return null;
   const url = new URL(request.url);
   if (url.origin !== origin || !url.pathname.startsWith(scopePath)) return null;
-  if (request.mode === 'navigate' || (request.headers.get('accept') || '').includes('text/html')) return 'page';
+  const accept = request.headers.get('accept') || '';
+  if (accept.includes('text/event-stream') || url.pathname.startsWith(`${scopePath}__aggr/`)) return null;
+  if (request.mode === 'navigate' || accept.includes('text/html')) return 'page';
   if (immutable(scopePath, url.pathname)) return 'asset';
   // Everything else (feeds, manifests, item representations) should stay current.
   return 'mutable';
+}
+
+function cacheable(response: Response): boolean {
+  if (response.status !== 200) return false;
+  if ((response.headers.get('content-type') || '').includes('text/event-stream')) return false;
+  const control = (response.headers.get('cache-control') || '').toLowerCase();
+  return !control.split(',').some((directive) => directive.trim() === 'no-store');
 }
 
 /** Content-addressed URLs never change meaning, so they are safe to serve from cache first. */
@@ -43,19 +54,48 @@ async function fromNetwork(ctx: WorkerContext, request: Request, timeout: number
   }
 }
 
+const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
+function requestPath(request: RequestInfo): string {
+  const raw = typeof request === 'string' ? request : request.url;
+  try {
+    return new URL(raw).pathname;
+  } catch {
+    return '';
+  }
+}
+
 /** The last good copy of this page, else the page that explains why there is none. */
 async function lastKnown(ctx: WorkerContext, request: Request): Promise<Response | undefined> {
   return (
     (await protectedResponse(ctx, request, true)) ||
-    (await runtimeResponse(ctx, request, { ignoreSearch: true })) ||
-    (await runtimeResponse(ctx, ctx.offlinePage))
+    (await runtimeResponse(ctx, request, 'page', { ignoreSearch: true })) ||
+    (await runtimeResponse(ctx, ctx.offlinePage, 'page'))
   );
 }
 
-/** Protected caches contain staged revisions too, so only their committed lookup may read them. */
-async function runtimeResponse(ctx: WorkerContext, request: RequestInfo, options?: CacheQueryOptions): Promise<Response | undefined> {
-  const names = [ctx.names.shell, ctx.names.pages, ctx.names.assets,
-    ...(await ctx.caches.keys()).filter((name) => name.startsWith(ctx.names.offlineSearchPrefix))];
+/**
+ * Protected caches contain staged revisions too, so only their committed lookup may read them.
+ * Scope lookups to the caches that can hold this route to avoid enumerating search caches on every
+ * page or image request.
+ */
+async function runtimeResponse(
+  ctx: WorkerContext,
+  request: RequestInfo,
+  route: Route,
+  options?: CacheQueryOptions,
+): Promise<Response | undefined> {
+  const names = route === 'page'
+    ? [ctx.names.pages, ctx.names.shell]
+    : route === 'asset'
+      ? [
+          ctx.names.assets,
+          ctx.names.shell,
+          ...(requestPath(request).slice(ctx.scopePath.length).startsWith('pagefind/')
+            ? (await ctx.caches.keys()).filter((name) => name.startsWith(ctx.names.offlineSearchPrefix))
+            : []),
+        ]
+      : [ctx.names.pages, ctx.names.shell, ctx.names.assets];
   for (const name of names) {
     const response = await (await ctx.caches.open(name)).match(request, options);
     if (response) return response;
@@ -98,6 +138,10 @@ export async function pageResponse(
   preload?: Promise<Response | undefined>,
   event?: ExtendableEventLike,
 ): Promise<Response> {
+  if (isOffline()) {
+    const offered = await lastKnown(ctx, request);
+    if (offered) return offered;
+  }
   const timeout = ctx.timeouts.network;
   try {
     // A navigation is already in flight before this worker wakes: preload is that request, and
@@ -109,7 +153,7 @@ export async function pageResponse(
     if (response === undefined) response = await fromNetwork(ctx, request, timeout);
     else if (response === null) return (await lastKnown(ctx, request)) || fromNetwork(ctx, request, timeout);
     if (response.ok) {
-      await remember(ctx, request, response, ctx.names.pages, PAGE_LIMIT, event);
+      if (cacheable(response)) await remember(ctx, request, response, ctx.names.pages, PAGE_LIMIT, event);
       return response;
     }
     // A host in trouble is no better than a host that cannot be reached: an error body must not
@@ -131,11 +175,14 @@ export async function assetResponse(
   limit: number,
   event?: ExtendableEventLike,
 ): Promise<Response> {
-  const cached = (await protectedResponse(ctx, request)) || (await runtimeResponse(ctx, request));
+  const cached = (await protectedResponse(ctx, request)) || (await runtimeResponse(ctx, request, 'asset'));
   if (cached) return cached;
   const response = await ctx.fetch(request);
-  if (response.ok) {
-    await remember(ctx, request, response, name, limit, event);
+  if (response.ok && cacheable(response)) {
+    const size = Number(response.headers.get('content-length'));
+    if (!Number.isFinite(size) || size <= MAX_RUNTIME_ASSET_BYTES) {
+      await remember(ctx, request, response, name, limit, event);
+    }
   }
   return response;
 }
@@ -144,10 +191,11 @@ export async function assetResponse(
 export async function mutableResponse(ctx: WorkerContext, request: Request, event?: ExtendableEventLike): Promise<Response> {
   // JSON, stylesheets and feeds need their own exact resource, never an HTML offline document
   // or another query's representation. Protected resources remain visible only after commit.
-  const cached = async () => (await protectedResponse(ctx, request)) || runtimeResponse(ctx, request);
+  const cached = async () => (await protectedResponse(ctx, request)) || runtimeResponse(ctx, request, 'mutable');
+  if (isOffline()) return (await cached()) || Response.error();
   try {
     const response = await fromNetwork(ctx, request, ctx.timeouts.network);
-    if (response.ok) await remember(ctx, request, response, ctx.names.pages, PAGE_LIMIT, event);
+    if (response.ok && cacheable(response)) await remember(ctx, request, response, ctx.names.pages, PAGE_LIMIT, event);
     if (response.status >= 500) return (await cached()) || response;
     return response;
   } catch {

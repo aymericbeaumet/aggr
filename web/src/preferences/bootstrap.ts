@@ -44,19 +44,24 @@ export function watchDates(doc: Document, style: string, now: () => number): voi
       const collect = (node: Node, descendants: boolean) => {
         const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
         if (!element) return;
-        const time = element.closest('time[datetime]');
-        if (time) times.add(time);
-        if (descendants && element === node) for (const found of element.querySelectorAll('time[datetime]')) times.add(found);
+        if (element.tagName === 'TIME') {
+          if (element.hasAttribute('datetime')) times.add(element);
+        } else if (descendants && element === node && element.childElementCount > 0) {
+          for (const found of element.querySelectorAll('time[datetime]')) times.add(found);
+        }
       };
       for (const record of records) {
-        collect(record.target, false);
+        if (record.target.nodeType === Node.ELEMENT_NODE && (record.target as Element).tagName === 'TIME') {
+          collect(record.target, false);
+        }
         for (const node of record.addedNodes) collect(node, true);
       }
+      if (!times.size) return;
       const at = now();
       for (const time of times) rewriteDate(time, style, at);
     };
     const observer = new MutationObserver(changed);
-    observer.observe(doc.documentElement, { childList: true, subtree: true, characterData: true });
+    observer.observe(doc.documentElement, { childList: true, subtree: true });
     doc.addEventListener(
       'DOMContentLoaded',
       () => {

@@ -33,7 +33,10 @@ export function cursorKey(rootPathname: string, href: string): string {
   return `aggr:list-cursor:${encodeURIComponent(rootPathname)}:${encodeURIComponent(url.href)}`;
 }
 
-type Store = Pick<Storage, 'getItem' | 'setItem'>;
+const CURSOR_PREFIX = 'aggr:list-cursor:';
+const CURSOR_LIMIT = 64;
+
+type Store = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'length' | 'key' | 'removeItem'>>;
 
 export function readCursor(store: Store, key: string): string | null {
   try {
@@ -48,6 +51,22 @@ export function readCursor(store: Store, key: string): string | null {
 
 export function writeCursor(store: Store, key: string, url: string): boolean {
   try {
+    if (
+      store.getItem(key) === null &&
+      typeof store.length === 'number' &&
+      typeof store.key === 'function' &&
+      typeof store.removeItem === 'function'
+    ) {
+      const existing: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const name = store.key(i);
+        if (name && name.startsWith(CURSOR_PREFIX)) existing.push(name);
+      }
+      while (existing.length >= CURSOR_LIMIT) {
+        const drop = existing.shift();
+        if (drop) store.removeItem(drop);
+      }
+    }
     store.setItem(key, JSON.stringify({ url }));
     return true;
   } catch {

@@ -12,7 +12,7 @@
   import Header from './Header.svelte';
   import StatusBar from './StatusBar.svelte';
 
-  let { page, bodyHtml = '' }: { page: ClientPage; bodyHtml?: string } = $props();
+  let { page, bodyHtml = '', bodyNode = null }: { page: ClientPage; bodyHtml?: string; bodyNode?: HTMLElement | null } = $props();
 
   const view = $derived(page.page);
   const list = $derived(view.view === 'list');
@@ -32,7 +32,7 @@
 {#if view.view === 'list'}
 <Feed {page} list={view.data} />
 {:else if view.view === 'article'}
-<Article {page} article={view.data} {bodyHtml} />
+<Article {page} article={view.data} {bodyHtml} {bodyNode} />
 {:else if view.view === 'preferences'}
 <Preferences {page} view={view.data} />
 {:else if view.view === 'offline'}

@@ -45,6 +45,10 @@ impl ResolutionSet {
     fn insert(&mut self, provider: NetworkProvider, link: &str, found: Found) {
         self.0.insert(key(provider, link), found);
     }
+
+    fn remove(&mut self, provider: NetworkProvider, link: &str) {
+        self.0.remove(&key(provider, link));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,13 +172,15 @@ pub async fn resolve(
             }
             let cache = cache_path(&cache_root, provider, &item.front.link);
             let cached = read_cache(&cache);
-            if let Some(entry) = cached.as_ref()
-                && cache_is_fresh(entry, now)
-            {
+            if let Some(entry) = cached.as_ref() {
+                // Keep cached matches when stale so items past MAX_LOOKUPS or transient refresh
+                // failures retain their links instead of dropping them from .aggr-discussions.json.
                 if let Some(found) = &entry.found {
                     out.insert(provider, &item.front.link, found.clone());
                 }
-                continue;
+                if cache_is_fresh(entry, now) {
+                    continue;
+                }
             }
             if jobs.len() < MAX_LOOKUPS {
                 jobs.push(Job {
@@ -215,6 +221,7 @@ pub async fn resolve(
                 out.insert(job.provider, &job.link, found);
             }
             Ok(Lookup::Empty) => {
+                out.remove(job.provider, &job.link);
                 if let Err(err) = write_cache(
                     &job.cache,
                     &CacheEntry {
@@ -247,14 +254,18 @@ fn cache_path(root: &Path, provider: NetworkProvider, link: &str) -> PathBuf {
 }
 
 fn read_cache(path: &Path) -> Option<CacheEntry> {
-    std::fs::read(path)
+    let entry = std::fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    crate::cache::mark_used(path);
+    Some(entry)
 }
 
 fn write_cache(path: &Path, entry: &CacheEntry) -> Result<()> {
     crate::cache::write(path, &serde_json::to_vec(entry)?)
-        .with_context(|| format!("writing {}", path.display()))
+        .with_context(|| format!("writing {}", path.display()))?;
+    crate::cache::mark_used(path);
+    Ok(())
 }
 
 fn cache_is_fresh(entry: &CacheEntry, now: DateTime<Utc>) -> bool {
@@ -670,5 +681,63 @@ mod tests {
             5
         );
         assert_eq!(first.fingerprint(), first.fingerprint());
+    }
+
+    #[tokio::test]
+    async fn stale_cached_discussions_survive_lookup_cap_and_unavailable_providers() {
+        let cache = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let stale = now - Duration::days(3);
+        let cache_root = Namespace::Discussions.dir(cache.path());
+        let mut items = Vec::new();
+        for idx in 0..=MAX_LOOKUPS {
+            let link = format!("https://example.com/post-{idx}");
+            let found = Found {
+                url: format!("https://x.com/i/status/{idx}"),
+                score: idx as i64 + 1,
+            };
+            write_cache(
+                &cache_path(&cache_root, NetworkProvider::X, &link),
+                &CacheEntry {
+                    checked_at: stale,
+                    found: Some(found),
+                    misses: 0,
+                },
+            )
+            .unwrap();
+            items.push(crate::model::Item {
+                path: format!("items/blog/2026/09/2026-09-01-post-{idx:03}.md"),
+                front: crate::model::FrontMatter {
+                    title: format!("Post {idx}"),
+                    link,
+                    source: "blog".into(),
+                    published: Some(stale - Duration::minutes((MAX_LOOKUPS - idx) as i64)),
+                    ..Default::default()
+                },
+                body: String::new(),
+            });
+        }
+        let config = crate::config::Config::parse("[defaults]\ndiscussions = [\"x\"]\n").unwrap();
+        let client =
+            Arc::new(crate::http::Client::new(&crate::config::FetchConfig::default()).unwrap());
+        // Without X_BEARER_TOKEN, queued lookups return Lookup::Unavailable and the oldest item
+        // sits past MAX_LOOKUPS; every cached link must survive in the resolved set.
+        let resolved = resolve(
+            &config.defaults.discussions,
+            &BTreeMap::new(),
+            &items,
+            client,
+            cache.path(),
+            now,
+        )
+        .await
+        .unwrap();
+        for idx in 0..=MAX_LOOKUPS {
+            let link = format!("https://example.com/post-{idx}");
+            let found = resolved
+                .get(NetworkProvider::X, &link)
+                .unwrap_or_else(|| panic!("lost cached match for {link}"));
+            assert_eq!(found.url, format!("https://x.com/i/status/{idx}"));
+        }
     }
 }

@@ -57,21 +57,28 @@
       return;
     }
     const viewport = window.visualViewport;
+    let frame = 0;
     const update = () => {
+      frame = 0;
       const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
       const available = Math.max(0, Math.floor(bottom - node.getBoundingClientRect().top - 8));
-      maxHeight = `min(24rem, ${available}px)`;
+      const next = `min(24rem, ${available}px)`;
+      if (next !== maxHeight) maxHeight = next;
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(update);
     };
     update();
     viewport?.addEventListener('resize', update, { passive: true });
     viewport?.addEventListener('scroll', update, { passive: true });
     window.addEventListener('resize', update, { passive: true });
-    window.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('scroll', schedule, { passive: true });
     return () => {
+      if (frame) cancelAnimationFrame(frame);
       viewport?.removeEventListener('resize', update);
       viewport?.removeEventListener('scroll', update);
       window.removeEventListener('resize', update);
-      window.removeEventListener('scroll', update);
+      window.removeEventListener('scroll', schedule);
     };
   });
 

@@ -8,16 +8,33 @@ use crate::model::{ContentKind, FrontMatter};
 
 pub fn normalize_aggregator_metadata(body: &str, front: &mut FrontMatter) -> String {
     // An aggregator's summary describes the submission rather than the article — `Article URL: …
-    // Points: …` is machine metadata whichever way the body was captured — so it is dropped before
-    // the extracted-body shortcut below, or it would survive on exactly the articles that read
-    // best and stand in for their excerpt wherever one is shown.
-    if front.summary.as_deref().is_some_and(|summary| {
-        parse_metadata(
-            &summary.split_whitespace().collect::<Vec<_>>().join(" "),
-            &front.link,
-        )
-        .is_some()
-    }) {
+    // Points: …` is machine metadata whichever way the body was captured — so it is extracted and
+    // dropped before the extracted-body shortcut below, or extracted articles would lose their
+    // discussion link and carry raw bookkeeping as their excerpt.
+    if let Some(summary) = front.summary.as_deref() {
+        let collapsed = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(metadata) = parse_metadata(&collapsed, &front.link) {
+            for (key, value) in metadata {
+                front.extra.entry(key).or_insert(value);
+            }
+            front.summary = None;
+        } else if let Some((prefix, metadata)) = split_trailing_discussion_metadata(&collapsed) {
+            for (key, value) in metadata {
+                front.extra.entry(key).or_insert(value);
+            }
+            front.summary = (!prefix.is_empty()).then_some(prefix);
+        }
+    }
+    if front
+        .summary
+        .as_deref()
+        .is_some_and(|summary| summary.trim().eq_ignore_ascii_case("comments"))
+        && front
+            .extra
+            .get("comments_url")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .is_some_and(is_lobsters_discussion_url)
+    {
         front.summary = None;
     }
     if front.content == ContentKind::Extracted {
@@ -29,7 +46,94 @@ pub fn normalize_aggregator_metadata(body: &str, front: &mut FrontMatter) -> Str
     for (key, value) in cleaned.metadata {
         front.extra.entry(key).or_insert(value);
     }
+    if front
+        .summary
+        .as_deref()
+        .is_some_and(|summary| summary.trim().eq_ignore_ascii_case("comments"))
+        && front
+            .extra
+            .get("comments_url")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .is_some_and(is_lobsters_discussion_url)
+    {
+        front.summary = None;
+    }
     cleaned.body
+}
+
+/// Recognize aggregator bookkeeping HTML (Lobsters' `<p><a href="…">Comments</a></p>` or
+/// Hacker News' `Article URL: … Comments URL: …` summary) so page-backed extractors like YouTube
+/// do not mistake submission links for publisher prose.
+pub fn is_aggregator_bookkeeping_html(html: &str, article_link: &str) -> bool {
+    if lobsters_comments_only_html(html).is_some() {
+        return true;
+    }
+    let text = super::html_to_text(html);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    parse_metadata(&collapsed, article_link).is_some()
+}
+
+/// Recognize Lobsters' link-only feed entry `<p><a href="https://lobste.rs/s/...">Comments</a></p>`.
+pub fn lobsters_comments_only_html(html: &str) -> Option<String> {
+    let fragment = scraper::Html::parse_fragment(html);
+    let mut links = Vec::new();
+    let mut non_link_text = String::new();
+    for node in fragment.tree.nodes() {
+        match node.value() {
+            scraper::Node::Element(el) if el.name() == "a" => {
+                let href = el.attr("href")?;
+                if !is_lobsters_discussion_url(href) {
+                    return None;
+                }
+                let text = scraper::ElementRef::wrap(node)
+                    .map(|el| el.text().collect::<String>())
+                    .unwrap_or_default();
+                if !text.trim().eq_ignore_ascii_case("comments") {
+                    return None;
+                }
+                links.push(href.to_string());
+            }
+            scraper::Node::Element(el)
+                if matches!(
+                    el.name(),
+                    "img" | "video" | "audio" | "iframe" | "pre" | "code"
+                ) =>
+            {
+                return None;
+            }
+            scraper::Node::Text(text) => {
+                let inside_link = node.ancestors().any(|ancestor| {
+                    ancestor
+                        .value()
+                        .as_element()
+                        .is_some_and(|el| el.name() == "a")
+                });
+                if !inside_link {
+                    non_link_text.push_str(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    if links.len() == 1 && non_link_text.trim().is_empty() {
+        links.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn is_lobsters_discussion_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str() == Some("lobste.rs")
+        && url
+            .path()
+            .strip_prefix("/s/")
+            .is_some_and(|path| !path.split('/').next().unwrap_or_default().is_empty())
 }
 
 struct CleanedFeedBody {
@@ -37,7 +141,46 @@ struct CleanedFeedBody {
     metadata: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
+fn clean_lobsters_comments_markdown(markdown: &str) -> Option<CleanedFeedBody> {
+    if !markdown.contains("lobste.rs/s/") {
+        return None;
+    }
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, markdown, &comrak::Options::default());
+    let mut blocks = root.children();
+    let paragraph = blocks.next()?;
+    if blocks.next().is_some() || !matches!(paragraph.data.borrow().value, NodeValue::Paragraph) {
+        return None;
+    }
+    let mut inlines = paragraph.children();
+    let link_node = inlines.next()?;
+    if inlines.next().is_some() {
+        return None;
+    }
+    let url = match &link_node.data.borrow().value {
+        NodeValue::Link(link) if is_lobsters_discussion_url(&link.url) => link.url.clone(),
+        _ => return None,
+    };
+    let mut label = String::new();
+    for child in link_node.children() {
+        match &child.data.borrow().value {
+            NodeValue::Text(text) => label.push_str(text),
+            _ => return None,
+        }
+    }
+    if !label.trim().eq_ignore_ascii_case("comments") {
+        return None;
+    }
+    Some(CleanedFeedBody {
+        body: String::new(),
+        metadata: BTreeMap::from([("comments_url".to_string(), url.into())]),
+    })
+}
+
 fn clean_feed_body(markdown: &str, article_link: &str) -> Option<CleanedFeedBody> {
+    if let Some(cleaned) = clean_lobsters_comments_markdown(markdown) {
+        return Some(cleaned);
+    }
     if !markdown.contains("Article URL:") || !markdown.contains("Comments URL:") {
         return None;
     }
@@ -117,6 +260,24 @@ fn parse_metadata(
     if article != original || !matches!(article.scheme(), "http" | "https") {
         return None;
     }
+    parse_discussion_tail(rest)
+}
+
+/// Split a trailing `Comments URL: <known> [Points: N] [# Comments: M]` suffix appended by
+/// aggregators (such as `hnrss.org` on submissions with author text) to the end of a summary.
+fn split_trailing_discussion_metadata(
+    text: &str,
+) -> Option<(String, BTreeMap<String, serde_yaml_ng::Value>)> {
+    let marker = "Comments URL: ";
+    let start = text.rfind(marker)?;
+    if start > 0 && !text.as_bytes()[start - 1].is_ascii_whitespace() {
+        return None;
+    }
+    let metadata = parse_discussion_tail(&text[start + marker.len()..])?;
+    Some((text[..start].trim_end().to_string(), metadata))
+}
+
+fn parse_discussion_tail(rest: &str) -> Option<BTreeMap<String, serde_yaml_ng::Value>> {
     let (comments, counts) = rest.split_once(' ').unwrap_or((rest, ""));
     let comments = url::Url::parse(comments).ok()?;
     if !matches!(comments.scheme(), "http" | "https")
@@ -198,18 +359,112 @@ mod tests {
             Some("A meaningful description of the document.")
         );
         // An extracted body is the article's own and is left alone, but the aggregator's summary
-        // describes the submission whichever way the body arrived, so it goes either way.
+        // describes the submission whichever way the body arrived, so its metadata is preserved
+        // and the raw summary is dropped.
         front.content = ContentKind::Extracted;
+        front.extra.clear();
         front.summary = Some(summary.clone());
         assert_eq!(
             normalize_aggregator_metadata(&bookkeeping(), &mut front),
             bookkeeping()
         );
         assert!(front.summary.is_none());
+        assert_eq!(front.extra["comments_url"].as_str(), Some(COMMENTS));
+        assert_eq!(front.extra["points"].as_u64(), Some(120));
+        assert_eq!(front.extra["num_comments"].as_u64(), Some(21));
         front.content = ContentKind::None;
         front.summary = Some(summary.clone());
         assert!(normalize_aggregator_metadata(&summary, &mut front).is_empty());
         assert!(front.summary.is_none());
+    }
+
+    #[test]
+    fn lobsters_comments_only_entries_become_empty_with_discussion_metadata() {
+        let discussion = "https://lobste.rs/s/abc123/some_story";
+        // Lobsters RSS <description> carries only a link to the discussion thread.
+        assert_eq!(
+            lobsters_comments_only_html(&format!("<p><a href=\"{discussion}\">Comments</a></p>")),
+            Some(discussion.to_string())
+        );
+        assert!(is_aggregator_bookkeeping_html(
+            &format!("<p><a href=\"{discussion}\">Comments</a></p>"),
+            ARTICLE
+        ));
+        assert!(is_aggregator_bookkeeping_html(
+            &format!(
+                "<p>Article URL: <a href=\"{ARTICLE}\">{ARTICLE}</a></p>\
+                 <p>Comments URL: <a href=\"{COMMENTS}\">{COMMENTS}</a></p>\
+                 <p>Points: 120</p><p># Comments: 21</p>"
+            ),
+            ARTICLE
+        ));
+        let mut front: FrontMatter = serde_yaml_ng::from_str(&format!(
+            "title: Story\nlink: {ARTICLE}\nsource: lobsters\nfirst_seen: 2026-09-21T00:00:00Z\ncontent: feed\n"
+        ))
+        .unwrap();
+        front.summary = Some("Comments".into());
+        assert!(
+            normalize_aggregator_metadata(&format!("[Comments]({discussion})\n"), &mut front)
+                .is_empty()
+        );
+        assert!(front.summary.is_none());
+        assert_eq!(front.extra["comments_url"].as_str(), Some(discussion));
+
+        // Neighboring cases that must not be stripped.
+        for html in [
+            format!("<p>Read the <a href=\"{discussion}\">Comments</a> too.</p>"),
+            format!("<p><a href=\"{discussion}\">Discussion</a></p>"),
+            "<p><a href=\"https://example.com/s/abc123\">Comments</a></p>".into(),
+            format!(
+                "<p><img src=\"https://example.com/a.png\"><a href=\"{discussion}\">Comments</a></p>"
+            ),
+        ] {
+            assert!(lobsters_comments_only_html(&html).is_none(), "{html}");
+        }
+        for md in [
+            format!("Real prose.\n\n[Comments]({discussion})\n"),
+            format!("See [Comments]({discussion}) for details.\n"),
+            format!("```markdown\n[Comments]({discussion})\n```\n"),
+            format!("[Discussion]({discussion})\n"),
+            "[Comments](https://example.com/s/abc123)\n".into(),
+        ] {
+            assert!(clean_feed_body(&md, ARTICLE).is_none(), "{md}");
+        }
+    }
+
+    #[test]
+    fn trailing_hn_summary_bookkeeping_keeps_author_note_and_extracts_metadata() {
+        // hnrss.org omits `Article URL:` when the submitter added an opening note and appends
+        // `Comments URL: … Points: … # Comments: …` to the end of the summary.
+        let mut front: FrontMatter = serde_yaml_ng::from_str(&format!(
+            "title: Launch\nlink: {ARTICLE}\nsource: hacker-news\nfirst_seen: 2026-09-21T00:00:00Z\ncontent: extracted\n"
+        ))
+        .unwrap();
+        front.summary = Some(format!(
+            "Author here. Happy to answer questions. Comments URL: {COMMENTS} Points: 800 # Comments: 420"
+        ));
+        normalize_aggregator_metadata("Full extracted article body.\n", &mut front);
+        assert_eq!(
+            front.summary.as_deref(),
+            Some("Author here. Happy to answer questions.")
+        );
+        assert_eq!(front.extra["comments_url"].as_str(), Some(COMMENTS));
+        assert_eq!(front.extra["points"].as_u64(), Some(800));
+        assert_eq!(front.extra["num_comments"].as_u64(), Some(420));
+
+        // Neighboring case: trailing prose or an unknown discussion host stays untouched.
+        assert!(
+            split_trailing_discussion_metadata(&format!(
+                "Note. Comments URL: {COMMENTS} Points: 800 and more text"
+            ))
+            .is_none()
+        );
+        assert!(
+            split_trailing_discussion_metadata(
+                "Note. Comments URL: https://example.com/item?id=1 Points: 800"
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -320,8 +320,9 @@ fn media_policy_controls_previews_and_refresh_preserves_existing_captures() {
     assert!(bytes.len() <= 384 * 1024);
     assert_eq!(
         image::guess_format(&bytes).unwrap(),
-        image::ImageFormat::WebP
+        image::ImageFormat::Jpeg
     );
+    assert!(bytes.windows(2).any(|marker| marker == [0xff, 0xc2]));
 
     let tip = repo.origin_rev("aggr").unwrap();
     repo.aggr()
@@ -529,7 +530,7 @@ fn article_images_keep_exact_masters_and_publish_lossless_responsive_assets() {
     });
     let repo = TestRepo::new();
     repo.write_raw_config(&format!(
-        "[defaults]\ncontent_download_strategy = \"feed\"\nmedia_download_strategy = \"original\"\nmax_age_days = 0\n[[sources]]\nname = \"Demo\"\nurl = \"{}\"\n",
+        "[site]\nmedia_image_format = \"original\"\n[defaults]\ncontent_download_strategy = \"feed\"\nmedia_download_strategy = \"original\"\nmax_age_days = 0\n[[sources]]\nname = \"Demo\"\nurl = \"{}\"\n",
         server.url("/feed.json")
     ));
 

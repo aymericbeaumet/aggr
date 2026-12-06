@@ -6,6 +6,9 @@ title = "My reads"
 # Custom domain: the URL to build for, and the CNAME file GitHub Pages reads.
 # url = "https://reads.example.com"
 
+[defaults]
+media_download_strategy = "compressed"
+
 [[sources]]
 url = "https://blog.rust-lang.org/feed.xml"
 name = "Rust Blog"
@@ -20,11 +23,13 @@ category = "rust"
 url = "https://hnrss.org/frontpage?points=150"
 name = "Hacker News"
 category = "news"
+content_download_strategy = "article"
 
 [[sources]]
 url = "https://lobste.rs/rss"
 name = "Lobsters"
 category = "news"
+content_download_strategy = "article"
 
 [[sources]]
 url = "https://github.blog/changelog/feed/"

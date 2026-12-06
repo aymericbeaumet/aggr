@@ -1178,7 +1178,21 @@ fn convert_entry(entry: &Entry, feed_url: &Url) -> Option<RawItem> {
             })
         });
 
+    let (content_html, summary, lobsters_comments) = match content_html
+        .as_deref()
+        .and_then(crate::content::lobsters_comments_only_html)
+    {
+        Some(comments_url) => {
+            let summary = summary.filter(|text| !text.trim().eq_ignore_ascii_case("comments"));
+            (None, summary, Some(comments_url))
+        }
+        None => (content_html, summary, None),
+    };
+
     let mut extra = std::collections::BTreeMap::new();
+    if let Some(url) = lobsters_comments {
+        extra.insert("comments_url".to_string(), url.into());
+    }
     if let Some(url) = audio {
         extra.insert("audio_url".to_string(), url.to_string().into());
     }
@@ -2814,5 +2828,41 @@ Second paragraph.</media:description></media:group>
             validators.resolved_url.as_deref(),
             Some(server.url("/news/feed.xml").as_str())
         );
+    }
+
+    #[test]
+    fn lobsters_comments_only_description_becomes_comments_metadata_without_fake_body() {
+        let xml = r#"<rss version="2.0"><channel><title>Lobsters</title>
+            <item>
+                <title>From Paper to Screen</title>
+                <link>https://behdad.org/doc/from-paper-to-screen.pdf</link>
+                <comments>https://lobste.rs/s/abc123/from_paper_to_screen</comments>
+                <description>&lt;p&gt;&lt;a href="https://lobste.rs/s/abc123/from_paper_to_screen"&gt;Comments&lt;/a&gt;&lt;/p&gt;</description>
+            </item>
+            <item>
+                <title>Ask Lobsters</title>
+                <link>https://lobste.rs/s/xyz999/ask_lobsters</link>
+                <description>&lt;p&gt;What tools do you use?&lt;/p&gt;&lt;p&gt;&lt;a href="https://lobste.rs/s/xyz999/ask_lobsters"&gt;Comments&lt;/a&gt;&lt;/p&gt;</description>
+            </item>
+        </channel></rss>"#;
+        let (_, items) = parse(xml, "https://lobste.rs/rss");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].content_html, None);
+        assert_eq!(items[0].summary, None);
+        assert_eq!(
+            items[0]
+                .extra
+                .get("comments_url")
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("https://lobste.rs/s/abc123/from_paper_to_screen")
+        );
+        // Self-posts with real text keep their HTML body untouched.
+        assert!(
+            items[1]
+                .content_html
+                .as_deref()
+                .is_some_and(|html| html.contains("What tools do you use?"))
+        );
+        assert!(!items[1].extra.contains_key("comments_url"));
     }
 }

@@ -44,6 +44,8 @@ beforeEach(async () => {
 afterEach(() => {
   testTools.useRealTimers();
   document.documentElement.removeAttribute('data-navigating');
+  document.documentElement.removeAttribute('data-nav-swapped');
+  navigation.clear();
   scope.abort();
   for (const [type, listener, options] of documentEvents.mock.calls) document.removeEventListener(type, listener, options);
   for (const [type, listener, options] of windowEvents.mock.calls) window.removeEventListener(type, listener, options);
@@ -175,6 +177,39 @@ describe('page navigation', () => {
     expect(originalSignal.aborted).toBe(false);
     expect(currentPage.current).toBe(original);
     expect(navigation.pending).toBe(false);
+  });
+
+  it('seeds the initial landing page on leave so returning never refetches', async () => {
+    const fetch = testTools.fn(async () => response(new URL('/repo/article/', location.href).href));
+    testTools.stubGlobal('fetch', fetch);
+    await navigation.go('/repo/article/');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await navigation.go('/repo/');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(currentPage.model?.path).toBe('');
+  });
+
+  it('debounces brief pointer sweeps and cancels touch prefetch on scroll', async () => {
+    testTools.useFakeTimers();
+    const fetch = testTools.fn(async () => response(new URL('/repo/article/', location.href).href));
+    testTools.stubGlobal('fetch', fetch);
+    document.body.insertAdjacentHTML('beforeend', '<a id="row" href="/repo/article/">Article</a>');
+    const link = document.getElementById('row')!;
+    // Brief mouse sweep across a row does not prefetch.
+    link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    await testTools.advanceTimersByTimeAsync(30);
+    link.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse' }));
+    await testTools.advanceTimersByTimeAsync(100);
+    expect(fetch).not.toHaveBeenCalled();
+    // Touch scroll (>8px) cancels deferred touch prefetch.
+    link.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', clientX: 50, clientY: 100 }));
+    document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'touch', clientX: 50, clientY: 120 }));
+    await testTools.advanceTimersByTimeAsync(100);
+    expect(fetch).not.toHaveBeenCalled();
+    // Resting the pointer past the dwell threshold prefetches once.
+    link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    await testTools.advanceTimersByTimeAsync(70);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -35,7 +35,7 @@ use self::plan::{
 };
 use self::repair::{
     reconcile_duration, reconcile_podcast, repair_archived_images, repair_feed_captures,
-    repair_recordings, reprocess_stored_bodies,
+    repair_recordings, reprocess_stored_bodies_in_place,
 };
 use self::transaction::SourceTransaction;
 use super::Project;
@@ -190,18 +190,26 @@ pub(super) async fn run_with_cache_progress(
         "preparing archived article bodies and index",
         ownership.clone(),
         move || {
+            let mut items = index_store.items()?;
             let removed = if reprocess_args.dry_run {
                 0
             } else {
-                apply_retention(&index_store, &defaults, &retention_sources, now)?
+                apply_retention_to_items(
+                    &index_store,
+                    &mut items,
+                    &defaults,
+                    &retention_sources,
+                    now,
+                )?
             };
-            let reprocessed = reprocess_stored_bodies(
+            let reprocessed = reprocess_stored_bodies_in_place(
                 &index_store,
+                &mut items,
                 &reprocess_args,
                 &store_root,
                 &reprocess_cache,
             )?;
-            let (links, paths) = index_archive(index_store.items()?);
+            let (links, paths) = index_archive(items);
             Ok::<_, anyhow::Error>((links, paths, reprocessed, removed))
         },
     )
@@ -328,8 +336,11 @@ pub(super) async fn run_with_cache_progress(
         store.write_status(&status)?;
     }
 
+    let needs_post_retention = reprocessed > 0 || reports.iter().any(|report| report.added > 0);
     let removed = if args.dry_run {
         0
+    } else if !needs_post_retention {
+        initially_removed
     } else {
         initially_removed
             + apply_retention(
@@ -406,8 +417,18 @@ fn apply_retention(
     sources: &[Source],
     now: DateTime<Utc>,
 ) -> Result<usize> {
-    let items = store.items()?;
-    let drop = store.retention_plan(&items, sources, now)?;
+    let mut items = store.items()?;
+    apply_retention_to_items(store, &mut items, defaults, sources, now)
+}
+
+fn apply_retention_to_items(
+    store: &Store,
+    items: &mut Vec<crate::model::Item>,
+    defaults: &crate::config::Defaults,
+    sources: &[Source],
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let drop = store.retention_plan(items, sources, now)?;
     let configured: BTreeSet<&str> = sources.iter().map(|source| source.slug.as_str()).collect();
     let dropped: BTreeSet<&str> = drop.iter().map(String::as_str).collect();
     // Leaving the config is not a limit change. Recording it would suppress the feed if it is
@@ -419,9 +440,12 @@ fn apply_retention(
         })
         .map(|item| item.path.clone())
         .collect();
-    store.record_evictions(&items, &policy_drop, sources, defaults)?;
+    store.record_evictions(items, &policy_drop, sources, defaults)?;
     store.remove_items(&drop)?;
     store.remove_unconfigured_sources(&configured)?;
+    if !dropped.is_empty() {
+        items.retain(|item| !dropped.contains(item.path.as_str()));
+    }
     Ok(drop.len())
 }
 
@@ -708,13 +732,13 @@ async fn fetch_one_inner(
             candidates.retain(|(raw, _, known, _)| {
                 *known || !links.duplicate(&normalize_link(&raw.link))
             });
-            let candidates = candidates
+            let mut candidates = candidates
                 .into_iter()
                 .map(|(raw, keys, known, existing_path)| {
                     let date = raw.created_at().unwrap_or(options.now).min(options.now);
                     let dir = item_dir(slug, date);
                     let stem = file_stem(date, &raw.title);
-                    let stem = if existing_path.is_none() && !options.refresh {
+                    let stem = if existing_path.is_none() {
                         let identity = keys.first().map(String::as_str).unwrap_or(&raw.link);
                         unique_stem(&stem, identity, |stem| {
                             store.stem_exists(&dir, stem)
@@ -727,6 +751,9 @@ async fn fetch_one_inner(
                     (raw, keys, known, existing_path, stem)
                 })
                 .collect::<Vec<_>>();
+            // Paths are allocated oldest first above, but fetch the newest pages first. A
+            // publisher may rate-limit the run, and new articles should get the first requests.
+            candidates.reverse();
             let document_context = &context;
             let mut enriched = stream::iter(candidates)
                 .map(|(raw, keys, known, existing_path, stem)| async move {
@@ -752,8 +779,10 @@ async fn fetch_one_inner(
                             alt: Some(raw.title.clone()),
                         });
                     }
+                    let had_date = raw.published.is_some() || raw.updated.is_some();
                     let (mut raw, kind) =
                         heavy_content(&raw, source, client, cache_dir, article_failures).await;
+                    let redated = !had_date && raw.published.is_some() && existing_path.is_none();
                     if known {
                         raw.preview = None;
                         raw.images.clear();
@@ -907,14 +936,24 @@ async fn fetch_one_inner(
                         raw.remote_preview = None;
                     }
                     let (raw, mut planned) = prepare_item(raw, source, options, kind).await?;
-                    planned.stem = stem;
-                    Ok::<_, anyhow::Error>((raw, planned, keys, known, existing_path))
+                    if !redated {
+                        planned.stem = stem;
+                    }
+                    Ok::<_, anyhow::Error>((raw, planned, keys, known, existing_path, redated))
                 })
                 .buffer_unordered(options.article_concurrency);
             while let Some(result) = enriched.next().await {
-                let (raw, mut planned, keys, known, existing_path) = result?;
+                let (raw, mut planned, keys, known, existing_path, redated) = result?;
                 if let Some(existing_path) = existing_path.as_deref() {
                     use_existing_path(&mut planned, existing_path)?;
+                } else if redated {
+                    let identity = keys.first().map(String::as_str).unwrap_or(&raw.link);
+                    let dir = planned.dir.clone();
+                    planned.stem = unique_stem(&planned.stem, identity, |candidate| {
+                        store.stem_exists(&dir, candidate)
+                            || taken.contains(&(dir.clone(), candidate.to_string()))
+                    });
+                    taken.insert((dir, planned.stem.clone()));
                 }
                 if planned.html.is_some() {
                     planned.front.html = Some(format!("{}.html", planned.stem));
@@ -1090,6 +1129,8 @@ struct PageAnalysis {
     duration: Option<u64>,
     /// The account that published the page, when its URL does not already name one.
     publisher: Option<String>,
+    /// Document-level publication date recovered only when the feed entry carried no date.
+    published: Option<DateTime<Utc>>,
     interactive: bool,
     candidates: preview::HtmlCandidateGroups,
     /// ActivityPub representations worth a discovery request; empty for ordinary articles.
@@ -1104,6 +1145,7 @@ fn analyze_page(
     requested: &url::Url,
     audio: Option<&str>,
     wants_candidates: bool,
+    needs_published: bool,
 ) -> PageAnalysis {
     // Lazy and responsive image sources are promoted into `src` before parsing, as the preview
     // candidate scan expects; the other checks read elements that pass leaves untouched.
@@ -1116,6 +1158,11 @@ fn analyze_page(
     };
     let duration = recording_duration(&page, &document, media_url, audio);
     let publisher = page_publisher(&page, media_url);
+    let published = if needs_published {
+        sources::html::document_published(&document)
+    } else {
+        None
+    };
     let interactive = crate::site::interactive::mentions_interactive_markup(&page)
         && crate::site::interactive::is_interactive_document_in(&document);
     let candidates = if wants_candidates {
@@ -1132,6 +1179,7 @@ fn analyze_page(
         page,
         duration,
         publisher,
+        published,
         interactive,
         candidates,
         activity_alternates,
@@ -1268,6 +1316,7 @@ async fn heavy_content(
     let mut interactive = false;
     let mut duration = None;
     let mut publisher = None;
+    let mut page_published = None;
     let mut thread_link = None;
     let mut subscription_required = false;
     let mut archive_provenance = None;
@@ -1284,6 +1333,32 @@ async fn heavy_content(
             Ok(None) => {}
             Err(error) => log::debug!(
                 "{}: X thread expansion failed for {}: {error:#}",
+                source.slug,
+                url
+            ),
+        }
+        match crate::threads::expand_bsky(&url, source, client, &cache).await {
+            Ok(Some(expanded)) => {
+                preview_candidates.clear();
+                page_candidates = preview::html_candidate_groups(&expanded.html, &url);
+                return Ok(Some(expanded));
+            }
+            Ok(None) => {}
+            Err(error) => log::debug!(
+                "{}: Bluesky thread expansion failed for {}: {error:#}",
+                source.slug,
+                url
+            ),
+        }
+        match crate::threads::expand_reddit(&url, source, client, &cache).await {
+            Ok(Some(expanded)) => {
+                preview_candidates.clear();
+                page_candidates = preview::html_candidate_groups(&expanded.html, &url);
+                return Ok(Some(expanded));
+            }
+            Ok(None) => {}
+            Err(error) => log::debug!(
+                "{}: Reddit post expansion failed for {}: {error:#}",
                 source.slug,
                 url
             ),
@@ -1330,6 +1405,7 @@ async fn heavy_content(
             .and_then(serde_yaml_ng::Value::as_str)
             .map(str::to_owned);
         let requested = url.clone();
+        let needs_published = raw.published.is_none() && raw.updated.is_none();
         let (response, analysis) = tokio::task::spawn_blocking(move || {
             let analysis = analyze_page(
                 response.html_text(),
@@ -1337,6 +1413,7 @@ async fn heavy_content(
                 &requested,
                 audio.as_deref(),
                 wants_candidates,
+                needs_published,
             );
             (response, analysis)
         })
@@ -1344,6 +1421,7 @@ async fn heavy_content(
         .context("analysing the original page")?;
         duration = analysis.duration;
         publisher = analysis.publisher;
+        page_published = analysis.published;
         interactive = analysis.interactive;
         if wants_candidates {
             page_candidates = analysis.candidates;
@@ -1386,9 +1464,12 @@ async fn heavy_content(
         let extracted = match cache.extracted(&extraction_key, &response.final_url)? {
             Some(extracted) => extracted,
             None => {
+                let video_feed_description = raw
+                    .content_html
+                    .as_deref()
+                    .filter(|html| !content::is_aggregator_bookkeeping_html(html, &raw.link));
                 let extracted = if video {
-                    sources::youtube::extract(&page, &url, raw.content_html.as_deref(), client)
-                        .await
+                    sources::youtube::extract(&page, &url, video_feed_description, client).await
                 } else {
                     match content::extract_article_async(page, response.final_url.clone()).await {
                         Ok(extracted) => extracted,
@@ -1400,7 +1481,7 @@ async fn heavy_content(
                         Err(error) => return Err(error),
                     }
                 };
-                if !video || extracted.html != raw.content_html.as_deref().unwrap_or_default() {
+                if !video || extracted.html != video_feed_description.unwrap_or_default() {
                     cache.store_extracted(&extraction_key, &response.final_url, &extracted)?;
                 }
                 extracted
@@ -1457,6 +1538,9 @@ async fn heavy_content(
         // supplies what it knows about media and duration.
         Ok(None) => {
             let mut enriched = raw.clone();
+            if enriched.published.is_none() && enriched.updated.is_none() {
+                enriched.published = page_published;
+            }
             if subscription_required {
                 enriched
                     .extra
@@ -1489,6 +1573,9 @@ async fn heavy_content(
         }
         Ok(Some(extracted)) => {
             let mut enriched = raw.clone();
+            if enriched.published.is_none() && enriched.updated.is_none() {
+                enriched.published = page_published;
+            }
             for key in [
                 "subscription_required",
                 "archive_lookup_url",

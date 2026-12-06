@@ -95,4 +95,17 @@ describe('installFootnotes', () => {
     link?.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(false);
   });
+
+  it('marks both the reference and visible margin note active when following a reference on wide viewports', () => {
+    const root = region();
+    const controller = new AbortController();
+    installFootnotes(root, controller.signal);
+    const link = root.querySelector<HTMLAnchorElement>('#fnref-1');
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    link?.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(active(root)).toEqual(['footnote-ref', 'fnref-1-note']);
+    expect(document.activeElement?.id).toBe('fnref-1-note');
+    controller.abort();
+  });
 });

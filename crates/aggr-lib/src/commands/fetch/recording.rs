@@ -235,11 +235,15 @@ impl Probe {
             .take(33)
             .read_to_string(&mut value)
             .context("reading recording duration probe")?;
-        Ok(value
+        let parsed = value
             .trim()
             .parse::<u64>()
             .ok()
-            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds))))
+            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+        if parsed.is_some() {
+            crate::cache::mark_used(&self.0);
+        }
+        Ok(parsed)
     }
 
     fn record(&self, now: SystemTime) -> Result<()> {
@@ -259,6 +263,7 @@ impl Probe {
         temporary
             .persist(&self.0)
             .context("publishing recording duration probe")?;
+        crate::cache::mark_used(&self.0);
         Ok(())
     }
 }

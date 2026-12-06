@@ -19,7 +19,6 @@
 {#each article.authors as author (author)}<data class="p-author h-card" value={author} hidden></data>{/each}
 <header class="itemhead">
   <h1 class="p-name" tabindex="-1"><span class="itemhead-title">{#each words as word, index}{#if index}{' '}{/if}{#if word.includes('/')}<span class="itemhead-title-term">{word}</span>{:else}{word}{/if}{/each}</span></h1>
-  <span class="itemhead-title-compact" aria-hidden="true">{header.title}</span>
   <Metadata metadata={header.metadata} {base} labels={header.labels} />
   <span class="itemhead-progress" aria-hidden="true"></span>
   <span class="itemhead-fade" aria-hidden="true"></span>

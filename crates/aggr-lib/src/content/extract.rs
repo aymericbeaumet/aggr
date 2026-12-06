@@ -103,6 +103,14 @@ pub fn extract_article(page: &str, url: &Url) -> Result<ExtractedArticle> {
         }
     }
     let labels = crate::model::normalize_labels(labels);
+    // Page-level footers outside `<article>` carry legal/copyright chrome rather than article
+    // prose; Readability can unwrap a footer into a plain `<div>` and select it when the rest of
+    // the page is an interactive form or script shell. Footers inside `<article>` stay intact.
+    for footer in readability.doc.select("footer").iter() {
+        if !footer.ancestors(None).is("article") {
+            footer.remove();
+        }
+    }
     remove_translation_widgets(&readability);
     preserve_share_named_media_wrappers(&readability);
     preserve_cited_notes(&readability);
@@ -961,7 +969,7 @@ fn headline_dek(readability: &Readability) -> Option<String> {
     for node in readability
         .doc
         .select(
-            "[class*='headline' i] > p, [class*='standfirst' i], [class*='dek' i], [class*='subtitle' i], [id*='subtitle' i]",
+            "[class*='headline' i] > p, [class*='standfirst' i], [class*='dek' i], [class*='lede' i], [class*='subtitle' i], [id*='subtitle' i]",
         )
         .iter()
     {
@@ -1002,7 +1010,8 @@ fn headline_dek(readability: &Readability) -> Option<String> {
 }
 
 fn names_standfirst_or_dek(value: &str) -> bool {
-    name_tokens(value).any(|token| token == "dek" || token.contains("standfirst"))
+    name_tokens(value)
+        .any(|token| matches!(token.as_str(), "dek" | "lede") || token.contains("standfirst"))
 }
 
 /// A class or id token that is the subtitle, not a captions track (`subtitles`) or a longer word.
@@ -1213,14 +1222,28 @@ fn has_meaningful_extracted_content(html: &str, base: &Url) -> bool {
     })
 }
 
+/// Prefix tagging image identities inside the `Vec<String>` returned by [`feed_content_on_page`].
+/// A NUL prefix cannot collide with alphanumeric word shingles.
+const IMAGE_SENTINEL: &str = "\0img:";
+
 /// The runs of the feed entry's own words that the origin page repeats, normalised for
 /// comparison: overlapping windows of `SHINGLE_WORDS` words, kept only when the page carries at
 /// least `PAGE_COVERAGE` of them or `MIN_PRESENT_SHINGLES` of them in a row's worth. Empty when the entry carries no content worth the name, so a
-/// title-only or teaser feed never triggers the check.
+/// title-only or teaser feed never triggers the check. Image-only feeds (such as webcomics) fall
+/// back to tracking the non-icon images the page shares with the feed entry.
 pub fn feed_content_on_page(feed_html: &str, page: &str) -> Vec<String> {
     let shingles = shingles(&tokens(&html_to_text(feed_html)));
     if shingles.is_empty() {
-        return Vec::new();
+        let feed_images = content_image_identities(feed_html);
+        if feed_images.is_empty() {
+            return Vec::new();
+        }
+        let page_images = content_image_identities(&normalize_image_sources(page));
+        return feed_images
+            .into_iter()
+            .filter(|image| page_images.contains(image))
+            .map(|image| format!("{IMAGE_SENTINEL}{image}"))
+            .collect();
     }
     let page_words = padded(&tokens(&document_text(page)));
     let present: Vec<String> = shingles
@@ -1252,6 +1275,20 @@ pub fn extraction_misses_feed_content(
         return false;
     }
     let extracted_tokens = tokens(&html_to_text(extracted_html));
+    if present
+        .iter()
+        .all(|entry| entry.starts_with(IMAGE_SENTINEL))
+    {
+        let extracted_images = content_image_identities(&normalize_image_sources(extracted_html));
+        let kept_image = present
+            .iter()
+            .filter_map(|entry| entry.strip_prefix(IMAGE_SENTINEL))
+            .any(|image| extracted_images.contains(image));
+        if kept_image {
+            return false;
+        }
+        return extracted_tokens.len() <= LONG_EXTRACTION_WORDS;
+    }
     let extracted = padded(&extracted_tokens);
     let kept = present
         .iter()
@@ -1262,6 +1299,40 @@ pub fn extraction_misses_feed_content(
     }
     let feed_words = tokens(&html_to_text(feed_html)).len();
     extracted_tokens.len() <= (3 * feed_words + 40).max(LONG_EXTRACTION_WORDS)
+}
+
+/// Normalized host+path (or path) keys for non-icon `<img>` sources so protocol-relative URLs on
+/// an origin page (`//imgs.xkcd.com/comics/foo.png`) match their `https://` URLs in the feed.
+fn content_image_identities(html: &str) -> std::collections::HashSet<String> {
+    static IMG: OnceLock<Option<Selector>> = OnceLock::new();
+    let Some(selector) = IMG.get_or_init(|| Selector::parse("img[src]").ok()) else {
+        return std::collections::HashSet::new();
+    };
+    Html::parse_fragment(html)
+        .select(selector)
+        .filter_map(|img| img.value().attr("src"))
+        .filter(|src| !crate::media::is_site_icon(src))
+        .filter_map(image_identity)
+        .collect()
+}
+
+fn image_identity(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("data:") {
+        return None;
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let normalized = without_query
+        .strip_prefix("https://")
+        .or_else(|| without_query.strip_prefix("http://"))
+        .or_else(|| without_query.strip_prefix("//"))
+        .unwrap_or(without_query)
+        .trim_end_matches('/');
+    (!normalized.is_empty()).then(|| normalized.to_ascii_lowercase())
 }
 
 const MIN_FEED_WORDS: usize = 6;
@@ -2074,5 +2145,102 @@ mod tests {
         assert!(!is_placeholder_body(
             "Article URL: [https://example.com](https://example.com)\n\nPoints: 142\n"
         ));
+    }
+
+    #[test]
+    fn page_level_footer_copyright_is_not_extracted_as_article_body() {
+        // gotpqc.com: an interactive checker with a lede, a form card, and a page-level legal
+        // footer inside <main>. Removing the page-level footer keeps the lede and card prose
+        // instead of archiving the copyright notice.
+        let page = r#"<!doctype html><html><head><title>Got PQC?</title></head><body>
+<main>
+  <header>
+    <h1>Got PQC?</h1>
+    <p class="lede">Does your domain negotiate post-quantum key exchange?</p>
+  </header>
+  <div class="card">
+    <form id="check-form"><input id="domain" type="text"><button type="submit">Check</button></form>
+    <p class="cta">Missing PQC? Enable it with HAProxy:</p>
+    <p class="cta-link"><a href="https://www.haproxy.com/blog/how-to-enable-pqc">How to enable post-quantum cryptography and TLS termination with HAProxy</a></p>
+  </div>
+  <footer>
+    <div class="legal">
+      <p>© 2026 HAProxy Technologies, LLC. All rights reserved.</p>
+      <p>HAProxy® is a registered trademark of HAProxy Technologies SAS. All rights reserved.</p>
+    </div>
+  </footer>
+</main></body></html>"#;
+        let extracted =
+            extract_article(page, &Url::parse("https://www.gotpqc.com/").unwrap()).unwrap();
+        assert!(
+            extracted
+                .html
+                .contains("Does your domain negotiate post-quantum key exchange?"),
+            "{}",
+            extracted.html
+        );
+        assert!(
+            extracted.html.contains("Enable it with HAProxy"),
+            "{}",
+            extracted.html
+        );
+        assert!(
+            !extracted.html.contains("All rights reserved"),
+            "{}",
+            extracted.html
+        );
+
+        // Neighboring case: a blank script shell with only a legal footer must fail extraction.
+        let shell = r#"<!doctype html><html><head><title>App</title></head><body>
+<main><div id="root"></div></main>
+<footer><div class="legal"><p>© 2026 Example Corp. All rights reserved. Privacy policy and terms of service.</p></div></footer>
+</body></html>"#;
+        assert!(extract_article(shell, &base()).is_err());
+
+        // Neighboring case: ordinary article prose mentioning copyright notices outside <footer>
+        // stays intact, and `<article><footer>` tags remain available to label extraction.
+        let article_with_footer = r#"<!doctype html><html><head><title>Post</title></head><body>
+<article>
+  <h1>Deep Dive</h1>
+  <p>This essay examines transport security and explains why All rights reserved notices belong in legal footers rather than article prose.</p>
+  <footer><a rel="tag" href="/tags/tls">TLS</a></footer>
+</article></body></html>"#;
+        let kept = extract_article(article_with_footer, &base()).unwrap();
+        assert!(
+            kept.html.contains("All rights reserved notices belong"),
+            "{}",
+            kept.html
+        );
+        assert_eq!(kept.labels, ["tls"]);
+    }
+
+    #[test]
+    fn image_only_feed_entry_is_not_replaced_by_short_page_chrome() {
+        use super::{extraction_misses_feed_content, feed_content_on_page};
+
+        // xkcd.com: Atom entry is a single <img> with no prose; the HTML page uses a
+        // protocol-relative image src and Readability extracts only the short footer text.
+        let feed = r#"<img src="https://imgs.xkcd.com/comics/quantum_coffee.png" title="Hover text" alt="Hover text" />"#;
+        let page = r#"<html><body><div id="comic"><img src="//imgs.xkcd.com/comics/quantum_coffee.png" title="Hover text"></div><div id="bottom"><p>Selected Comics and licensing notice for Creative Commons Attribution-NonCommercial.</p></div></body></html>"#;
+        let present = feed_content_on_page(feed, page);
+        assert!(!present.is_empty());
+        let wrong_extraction = "<div><p>Selected Comics and licensing notice for Creative Commons Attribution-NonCommercial.</p></div>";
+        assert!(extraction_misses_feed_content(
+            wrong_extraction,
+            feed,
+            &present
+        ));
+
+        // Neighboring case 1: an extraction that kept the image is accepted.
+        let good_extraction = r#"<div><img src="https://imgs.xkcd.com/comics/quantum_coffee.png"><p>Caption</p></div>"#;
+        assert!(!extraction_misses_feed_content(
+            good_extraction,
+            feed,
+            &present
+        ));
+
+        // Neighboring case 2: a full long article (> 300 words) whose teaser carried an image is still trusted.
+        let long_essay = format!("<p>{}</p>", "word ".repeat(350));
+        assert!(!extraction_misses_feed_content(&long_essay, feed, &present));
     }
 }

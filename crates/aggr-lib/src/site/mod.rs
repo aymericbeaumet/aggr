@@ -43,8 +43,8 @@ use context::{
     SiteCtx, SiteIdentityCtx, SourceCtx,
 };
 use directory::{
-    Taxonomy, TaxonomyIndex, feed_items, indexed_items, source_contexts, source_members,
-    taxonomy_index, write_collection_feeds,
+    Taxonomy, TaxonomyIndex, feed_items, source_contexts, source_members, taxonomy_index,
+    write_collection_feeds,
 };
 use output_dir::MARKER;
 pub(crate) use output_dir::prepare_out_dir;
@@ -139,6 +139,70 @@ pub struct BuildInfo {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Window {
     pub rendered: Vec<usize>,
+}
+
+/// More than this many undated items from one source sharing the same `first_seen` second signal a
+/// historical archive import (such as first subscribing to an undated RSS feed) rather than newly
+/// published posts.
+const BULK_UNDATED_BATCH_LIMIT: usize = 5;
+
+fn is_undated(item: &Item) -> bool {
+    item.front.published.is_none() && item.front.updated.is_none()
+}
+
+fn bulk_undated_batches(items: &[Item]) -> std::collections::BTreeSet<(String, i64)> {
+    let mut counts = BTreeMap::<(&str, i64), usize>::new();
+    for item in items {
+        if is_undated(item) {
+            *counts
+                .entry((
+                    item.front.source.as_str(),
+                    item.front.first_seen.timestamp(),
+                ))
+                .or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count > BULK_UNDATED_BATCH_LIMIT)
+        .map(|((source, ts), _)| (source.to_string(), ts))
+        .collect()
+}
+
+fn is_bulk_undated(item: &Item, batches: &std::collections::BTreeSet<(String, i64)>) -> bool {
+    is_undated(item)
+        && !batches.is_empty()
+        && batches.iter().any(|(source, ts)| {
+            *ts == item.front.first_seen.timestamp() && source == item.front.source.as_str()
+        })
+}
+
+/// Split items (sorted newest first, with non-bulk items ahead of bulk undated archive imports)
+/// into the home-feed river. Bulk undated batches remain browsable in source/category/tag archives
+/// and search without burying recent dated posts; if excluding them would empty the home feed
+/// completely (for instance, a reader subscribed only to an undated archive), fall back to `window`.
+fn river_window(
+    items: &[Item],
+    batches: &std::collections::BTreeSet<(String, i64)>,
+    now: DateTime<Utc>,
+    max_items: usize,
+    max_age_days: u32,
+) -> Window {
+    let cutoff = now - Duration::days(i64::from(max_age_days));
+    let mut rendered = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if rendered.len() >= max_items {
+            break;
+        }
+        if !is_bulk_undated(item, batches) && item.created_at() >= cutoff {
+            rendered.push(index);
+        }
+    }
+    if !rendered.is_empty() || batches.is_empty() {
+        return Window { rendered };
+    }
+    let dates: Vec<_> = items.iter().map(Item::created_at).collect();
+    window(&dates, now, max_items, max_age_days)
 }
 
 /// Split items (sorted newest first, hidden already removed) into the recent feed and its tail.
@@ -458,6 +522,7 @@ pub fn build(
         .filter(|_| limit != u64::MAX && !info.hermetic)
         .and_then(|cache| crate::cache::budget_allowance(cache, limit))
         .map_or_else(|| budget::Attempt::new(limit), budget::Attempt::resuming);
+    let preparation_cache = dev::PreparationCache::default();
     loop {
         let mut media_budget = budget::MediaBudget::new(if info.hermetic {
             u64::MAX
@@ -471,6 +536,7 @@ pub fn build(
             project_root,
             info,
             &mut media_budget,
+            &preparation_cache,
         )?;
         if let Some(key) = &info.render_cache_key {
             write(
@@ -547,6 +613,11 @@ struct PreparedSite {
     per_page: usize,
 }
 
+enum PreparationMode<'a> {
+    Eager(&'a dev::PreparationCache),
+    Lazy(&'a dev::PreparationCache),
+}
+
 fn prepare_site(
     config: &Config,
     sources: &[Source],
@@ -554,9 +625,12 @@ fn prepare_site(
     project_root: &Path,
     info: &BuildInfo,
     media_budget: &mut budget::MediaBudget,
-    preparation_cache: Option<&dev::PreparationCache>,
+    mode: PreparationMode<'_>,
 ) -> Result<PreparedSite> {
-    let lazy = preparation_cache.is_some();
+    let (lazy, preparation_cache) = match mode {
+        PreparationMode::Eager(cache) => (false, Some(cache)),
+        PreparationMode::Lazy(cache) => (true, Some(cache)),
+    };
     let mut phase_started = std::time::Instant::now();
     let mut phase = |name| {
         if lazy {
@@ -668,7 +742,7 @@ fn prepare_site(
         .filter(is_visible_item)
         .collect();
     let mut source_ctxs = source_contexts(sources, store, &status, &stored_items)?;
-    let prepared_key = preparation_cache.map(|_| {
+    let prepared_key = (lazy && preparation_cache.is_some()).then(|| {
         crate::model::sha1_hex(
             format!(
                 "{config:?}:{sources:?}:{site:?}:{source_ctxs:?}:{}:{:?}:{:?}:{:?}:{}",
@@ -699,9 +773,11 @@ fn prepare_site(
     all_items = parallel::map(&all_items, |item| {
         Ok(dev::normalize_item(item, preparation_cache))
     })?;
+    let bulk_undated = bulk_undated_batches(&all_items);
     all_items.sort_by(|a, b| {
-        b.created_at()
-            .cmp(&a.created_at())
+        is_bulk_undated(a, &bulk_undated)
+            .cmp(&is_bulk_undated(b, &bulk_undated))
+            .then_with(|| b.created_at().cmp(&a.created_at()))
             .then_with(|| b.path.cmp(&a.path))
     });
     let source_by_slug: BTreeMap<&str, &SourceCtx> =
@@ -711,9 +787,9 @@ fn prepare_site(
         .map(|source| (source.slug.as_str(), source.discussions.as_slice()))
         .collect();
 
-    let dates: Vec<_> = all_items.iter().map(Item::created_at).collect();
-    let window = window(
-        &dates,
+    let window = river_window(
+        &all_items,
+        &bulk_undated,
         info.now,
         config.site.max_items,
         config.site.max_age_days,
@@ -751,32 +827,99 @@ fn prepare_site(
     }
     let media_policy = assets::MediaPolicy::defaults(&config.defaults)
         .with_image_format(config.site.media_image_format);
+    // Repeated source previews (logos, banners, default social cards) are identified directly from
+    // stored frontmatter hashes before gathering or publishing, so suppressed previews are never
+    // decoded, written to `_site/assets/`, or charged against `media_budget`.
+    let suppressed_stored_previews: std::collections::BTreeSet<usize> = if media_enabled {
+        let mut counts = BTreeMap::<(&str, &str), usize>::new();
+        for item in &all_items {
+            if let Some(preview) = &item.front.preview
+                && let Some((_, digest)) = preview.file.rsplit_once(".preview-")
+            {
+                *counts.entry((&item.front.source, digest)).or_default() += 1;
+            }
+        }
+        all_items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                item.front
+                    .preview
+                    .as_ref()
+                    .and_then(|preview| preview.file.rsplit_once(".preview-"))
+                    .and_then(|(_, digest)| counts.get(&(item.front.source.as_str(), digest)))
+                    .is_some_and(|&count| count >= SHARED_PICTURE_ARTICLES)
+                    .then_some(index)
+            })
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let any_archived_media = media_enabled
+        && all_items.iter().any(|item| {
+            let policy = media_policy.for_item(sources, item);
+            (policy.previews.archives()
+                && (item.front.preview.is_some() || !item.front.images.is_empty()))
+                || (policy.images.archives() && !item.front.images.is_empty())
+                || (policy.documents.archives() && item.front.document.is_some())
+        });
     // Reading, validating and decoding archived media dominates this phase, so it runs on worker
     // threads one window at a time, which bounds the assets held in memory. Publishing stays on
     // this thread in item order: the dedupe map, memo state and archive order never depend on
     // timing, so every worker count produces the same bytes.
     let media_window = parallel::window();
-    for (items, prepared) in all_items
+    for (window_index, (items, prepared)) in all_items
         .chunks(media_window)
         .zip(prepared_bodies.chunks(media_window))
+        .enumerate()
     {
-        let media = parallel::map(items, |item| {
-            if !media_enabled {
-                return Ok(assets::ItemMedia::default());
-            }
-            assets::ItemMedia::gather(
-                store,
-                item,
-                media_policy.for_item(sources, item),
-                &media_memo,
-                !budget::full_quality(
-                    item.created_at(),
-                    info.now,
-                    config.site.media_full_quality_days,
-                ),
-                compact_cache.as_deref(),
-            )
-        })?;
+        let base_index = window_index * media_window;
+        let media = if any_archived_media {
+            let indexed: Vec<(usize, &Item)> = items
+                .iter()
+                .enumerate()
+                .map(|(offset, item)| (base_index + offset, item))
+                .collect();
+            parallel::map(&indexed, |&(item_index, item)| {
+                let mut policy = media_policy.for_item(sources, item);
+                if suppressed_stored_previews.contains(&item_index) {
+                    policy.previews = crate::config::PreviewPolicy::Disabled;
+                }
+                assets::ItemMedia::gather(
+                    store,
+                    item,
+                    policy,
+                    &media_memo,
+                    !budget::full_quality(
+                        item.created_at(),
+                        info.now,
+                        config.site.media_full_quality_days,
+                    ),
+                    compact_cache.as_deref(),
+                )
+            })?
+        } else {
+            items
+                .iter()
+                .map(|item| {
+                    if !media_enabled {
+                        return Ok(assets::ItemMedia::default());
+                    }
+                    assets::ItemMedia::gather(
+                        store,
+                        item,
+                        media_policy.for_item(sources, item),
+                        &media_memo,
+                        !budget::full_quality(
+                            item.created_at(),
+                            info.now,
+                            config.site.media_full_quality_days,
+                        ),
+                        compact_cache.as_deref(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         for ((item, prepared), media) in items.iter().zip(prepared).zip(media) {
             let (source_name, category) = source_by_slug
                 .get(item.front.source.as_str())
@@ -957,6 +1100,7 @@ fn build_once(
     project_root: &Path,
     info: &BuildInfo,
     media_budget: &mut budget::MediaBudget,
+    preparation_cache: &dev::PreparationCache,
 ) -> Result<Summary> {
     let started = std::time::Instant::now();
     let mut phases: Vec<(&str, std::time::Duration)> = Vec::new();
@@ -975,7 +1119,7 @@ fn build_once(
         project_root,
         info,
         media_budget,
-        None,
+        PreparationMode::Eager(preparation_cache),
     )?;
     let collections = prepared.collections();
     let PreparedSite {
@@ -1017,25 +1161,55 @@ fn build_once(
         per_page,
     );
     let mut sitemap_urls: Vec<outputs::SitemapUrl> = Vec::new();
-    for collection in &collections {
-        let list = indexed_items(&archive_items, Some(&collection.indices));
-        pages += pages_ctx.write_list(
-            out,
-            collection.page(&list, &source_ctxs, &categories, &tags),
-            &mut sitemap_urls,
+    let list_tasks: Vec<(usize, Pager)> = collections
+        .iter()
+        .enumerate()
+        .flat_map(|(collection_index, collection)| {
+            paginate(&collection.prefix, collection.indices.len(), per_page)
+                .into_iter()
+                .map(move |pager| (collection_index, pager))
+        })
+        .collect();
+    let list_sitemaps = parallel::map(&list_tasks, |(collection_index, pager)| {
+        let collection = &collections[*collection_index];
+        let page_items: Vec<ItemCtx> = collection.indices[pager.range.clone()]
+            .iter()
+            .map(|&index| archive_items[index].clone())
+            .collect();
+        let html = pages_ctx.list_slice(
+            &collection.page(&[], &source_ctxs, &categories, &tags),
+            pager,
+            &page_items,
         )?;
-        if !collection.prefix.is_empty() {
-            let feed_items = feed_items(&list, &prepared_by_path, per_page);
-            write_collection_feeds(
-                out,
-                &site,
-                &build_ctx,
-                &collection.title,
-                &collection.prefix,
-                &feed_items,
-            )?;
-        }
-    }
+        write(&out.join(&pager.path).join("index.html"), html.as_bytes())?;
+        Ok(site.absolute(&pager.path).map(|url| {
+            outputs::SitemapUrl::new(url, page_items.iter().map(archive_modified_at).max())
+        }))
+    })?;
+    pages += list_tasks.len();
+    sitemap_urls.extend(list_sitemaps.into_iter().flatten());
+
+    let feed_collections: Vec<&page::Collection> = collections
+        .iter()
+        .filter(|collection| !collection.prefix.is_empty())
+        .collect();
+    parallel::map(&feed_collections, |collection| {
+        let slice_items: Vec<ItemCtx> = collection
+            .indices
+            .iter()
+            .take(per_page)
+            .map(|&index| archive_items[index].clone())
+            .collect();
+        let feed_items = feed_items(&slice_items, &prepared_by_path, per_page);
+        write_collection_feeds(
+            out,
+            &site,
+            &build_ctx,
+            &collection.title,
+            &collection.prefix,
+            &feed_items,
+        )
+    })?;
 
     let archive_updated = archive_items.iter().map(archive_modified_at).max();
     for (page, in_sitemap) in FIXED_PAGES {
@@ -1166,7 +1340,7 @@ fn build_once(
     let assets = renderer.write_static(out)?;
     phase("feeds and static assets");
 
-    let search_catalogue = pagefind::build_cached(
+    let published_search = pagefind::build_cached_with_files(
         out,
         &search_documents,
         &site.language,
@@ -1207,7 +1381,11 @@ fn build_once(
             precache: assets::precache_entries(out, paths, &written_assets)?,
             offline_catalog_url: "offline-catalog.json".into(),
             offline_count: config.preferences.offline_items,
-            search_manifest: offline::search_manifest(out, &search_catalogue)?,
+            search_manifest: offline::search_manifest_with_files(
+                out,
+                &published_search.catalogue,
+                Some(&published_search.files),
+            )?,
         };
         // Version the worker by its whole source, the compiled bundle's hashed name included, so
         // an installation never deletes a live precache when only the worker implementation or a
@@ -1391,13 +1569,11 @@ fn write_article(
     published_front.title = ctx.title.clone();
     let markdown = crate::store::frontmatter::render(&published_front, &published_body)?;
     write(&representation.with_extension("md"), markdown.as_bytes())?;
-    write(
-        &representation.with_extension("txt"),
-        outputs::text_item(&ctx).as_bytes(),
-    )?;
+    let text = outputs::text_item(&ctx);
+    write(&representation.with_extension("txt"), text.as_bytes())?;
     write(
         &representation.with_extension("rst"),
-        outputs::rst_item(&ctx).as_bytes(),
+        outputs::rst_from_text(&ctx.title, &text).as_bytes(),
     )?;
     write(
         &representation.with_extension("json"),
@@ -1634,6 +1810,79 @@ mod tests {
                 rendered: vec![0, 1, 2],
             }
         );
+    }
+
+    #[test]
+    fn bulk_undated_imports_do_not_bury_recent_river_items() {
+        let import_time = day(10);
+        let make = |source: &str,
+                    slug: &str,
+                    published: Option<DateTime<Utc>>,
+                    first_seen: DateTime<Utc>| Item {
+            path: format!("items/{source}/2026/09/{slug}"),
+            front: crate::model::FrontMatter {
+                title: slug.into(),
+                source: source.into(),
+                published,
+                first_seen,
+                ..Default::default()
+            },
+            body: "Body.".into(),
+        };
+        let mut items: Vec<Item> = (0..8)
+            .map(|i| make("essays", &format!("old-{i:02}"), None, import_time))
+            .collect();
+        // A later sync discovering one new undated essay from the same source stays in the river.
+        items.push(make(
+            "essays",
+            "brand-new-essay",
+            None,
+            import_time + Duration::hours(2),
+        ));
+        // A dated article from yesterday must stay ahead of the 8-item undated backfill.
+        items.push(make("news", "dated-story", Some(day(9)), day(9)));
+        // A batch of 8 dated articles sharing the same timestamp is never treated as undated bulk.
+        for i in 0..8 {
+            items.push(make(
+                "digest",
+                &format!("dated-{i:02}"),
+                Some(day(8)),
+                import_time,
+            ));
+        }
+
+        let batches = bulk_undated_batches(&items);
+        items.sort_by(|a, b| {
+            is_bulk_undated(a, &batches)
+                .cmp(&is_bulk_undated(b, &batches))
+                .then_with(|| b.created_at().cmp(&a.created_at()))
+                .then_with(|| b.path.cmp(&a.path))
+        });
+        let w = river_window(&items, &batches, import_time + Duration::hours(3), 50, 30);
+        let river_titles: Vec<&str> = w
+            .rendered
+            .iter()
+            .map(|&index| items[index].front.title.as_str())
+            .collect();
+        assert_eq!(river_titles[0], "brand-new-essay");
+        assert_eq!(river_titles[1], "dated-story");
+        assert_eq!(river_titles.len(), 10);
+        assert!(river_titles.iter().all(|title| !title.starts_with("old-")));
+        // All 8 undated essays remain in the sorted archive list behind the dated items.
+        assert_eq!(items.len(), 18);
+        assert!(
+            items[10..]
+                .iter()
+                .all(|item| item.front.title.starts_with("old-"))
+        );
+
+        // An archive containing only a bulk undated batch still renders on the home page.
+        let only_bulk: Vec<Item> = (0..8)
+            .map(|i| make("essays", &format!("solo-{i:02}"), None, import_time))
+            .collect();
+        let solo_batches = bulk_undated_batches(&only_bulk);
+        let solo = river_window(&only_bulk, &solo_batches, import_time, 50, 30);
+        assert_eq!(solo.rendered.len(), 8);
     }
 
     #[test]
@@ -2253,7 +2502,11 @@ mod tests {
     #[test]
     fn build_budget_preserves_text_and_archives_while_prioritizing_recent_media() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut config, sources, store) = fixture(dir.path(), 2, "pwa = true\n");
+        let (mut config, sources, store) = fixture(
+            dir.path(),
+            2,
+            "pwa = true\nmedia_image_format = \"original\"\n",
+        );
         let mut images = Vec::new();
         let mut items = store.items().unwrap();
         items.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2356,6 +2609,7 @@ mod tests {
             dir.path(),
             &build_info,
             &mut budget::MediaBudget::new(0),
+            &dev::PreparationCache::default(),
         )
         .unwrap();
         let core_bytes = budget::output_bytes(&build_info.out).unwrap();
@@ -3733,7 +3987,11 @@ category = "Science"
     #[test]
     fn build_publishes_lossless_article_images_without_changing_portable_outputs() {
         let dir = tempfile::tempdir().unwrap();
-        let (config, sources, store) = fixture(dir.path(), 1, "pwa = true\n");
+        let (config, sources, store) = fixture(
+            dir.path(),
+            1,
+            "pwa = true\nmedia_image_format = \"original\"\n",
+        );
         let mut item = store.items().unwrap().remove(0);
         let (directory, stem) = item.path.rsplit_once('/').unwrap();
         let source = "https://blog.example/article-diagram.png";

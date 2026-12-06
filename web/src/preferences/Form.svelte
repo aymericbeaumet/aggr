@@ -8,6 +8,8 @@
   import type { PreferenceSchema } from '@aggr-model/PreferenceSchema';
   import type { PreferenceValue } from './rules';
   import { openShortcutHelp } from '../shortcuts/help';
+  import { offlineSummary } from '../offline/summary';
+  import { offline } from '../state/offline.svelte';
   import { page as shown } from '../state/page.svelte';
   import { messages, preferences } from '../state/preferences.svelte';
   import { copyLink, importFile, importFragment, saveFile, share } from './actions';
@@ -16,6 +18,7 @@
 
   const values = $derived(preferences.values ?? {});
   const fields = $derived(new Map(schema.groups.flatMap((group) => group.fields.map((field) => [field.key, field] as const))));
+  const offlineStatus = $derived(offlineSummary(offline.status, Boolean(shown.model?.site.pwa) && offline.enabled));
   let canShare = $state(false);
   let ready = $state(false);
   const root = () => shown.root || document.baseURI;
@@ -23,6 +26,13 @@
   let link = $state('');
   let linkField: HTMLInputElement | undefined = $state();
   let fileField: HTMLInputElement | undefined = $state();
+  let importHeading: HTMLHeadingElement | undefined = $state();
+
+  $effect(() => {
+    if (!preferences.pending || !importHeading) return;
+    importHeading.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
+    importHeading.focus({ preventScroll: true });
+  });
 
   /** The control's current text: the loaded value, else what the build rendered. */
   const text = (field: PreferenceField): string => String(values[field.key] ?? field.value);
@@ -85,7 +95,7 @@
 
 {#snippet help(id: string, label: string, explanation: string)}<details class="preference-help"><summary aria-label={label} title={explanation}>?</summary><span {id} class="preference-help-text">{explanation}</span></details>{/snippet}
 
-<fieldset id="preferences-controls" class="preferences-controls" disabled={!ready} hidden={!ready}>
+<fieldset id="preferences-controls" class="preferences-controls" disabled={!ready}>
 {#each schema.groups as group (group.id)}
 <section class="preferences-group" aria-labelledby="{group.id}-heading">
   <h2 id="{group.id}-heading">{group.title}</h2>
@@ -109,14 +119,14 @@
   </div>
   {/if}
   {/each}
-  {#if group.id === 'offline'}<p id="offline-download-status" class="muted" role="status" aria-live="polite">Checking offline availability…</p>{/if}
+  {#if group.id === 'offline'}<p id="offline-download-status" class="muted" role="status" aria-live="polite">{offlineStatus}</p>{/if}
   {#if group.id === 'keyboard'}
   <p class="setting"><button class="text-button" type="button" id="show-shortcuts" command="show-modal" commandfor="shortcut-help" aria-haspopup="dialog" onclick={showShortcuts}>Show keyboard shortcuts</button></p>
   {/if}
 </section>
 {/each}
 <section id="preferences-import" class="preferences-group preferences-import" aria-labelledby="preferences-import-heading" hidden={!preferences.pending}>
-  <h2 id="preferences-import-heading">Review imported preferences</h2>
+  <h2 id="preferences-import-heading" tabindex="-1" bind:this={importHeading}>Review imported preferences</h2>
   <ul id="preferences-import-summary">{#each Object.entries(preferences.pending ?? {}) as [key, value] (key)}<li>{summary(key, value)}</li>{/each}</ul>
   <div class="preference-actions"><button data-preferences-action="apply" type="button" onclick={() => preferences.confirm()}>Apply preferences</button><button data-preferences-action="cancel" type="button" onclick={() => preferences.cancel()}>Cancel</button></div>
 </section>

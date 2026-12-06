@@ -393,7 +393,7 @@ fn one_parse_yields_every_page_derived_fact() {
 <aside><label>Shape<select></select></label><input type="range"><button>Reset</button></aside>
 <script src="/vendor/three.js"></script></body></html>"#
     );
-    let analysis = analyze_page(page.clone(), &page_url, &page_url, Some(audio), true);
+    let analysis = analyze_page(page.clone(), &page_url, &page_url, Some(audio), true, false);
     assert_eq!(analysis.duration, Some(1671));
     assert_eq!(analysis.publisher, None);
     assert!(analysis.interactive);
@@ -423,6 +423,7 @@ fn one_parse_yields_every_page_derived_fact() {
         &page_url,
         None,
         false,
+        false,
     );
     assert_eq!(plain.duration, None);
     assert_eq!(plain.publisher, None);
@@ -435,7 +436,7 @@ fn one_parse_yields_every_page_derived_fact() {
 fn a_watch_page_names_the_channel_its_own_url_cannot() {
     let page = r#"<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abc","channelId":"UC123"},"microformat":{"playerMicroformatRenderer":{"ownerProfileUrl":"http://www.youtube.com/@Veritasium","lengthSeconds":"600"}}};</script>"#;
     let watch = Url::parse("https://www.youtube.com/watch?v=abc").unwrap();
-    let analysis = analyze_page(page.into(), &watch, &watch, None, false);
+    let analysis = analyze_page(page.into(), &watch, &watch, None, false, false);
     assert_eq!(
         analysis.publisher.as_deref(),
         Some("https://www.youtube.com/@Veritasium")
@@ -445,8 +446,21 @@ fn a_watch_page_names_the_channel_its_own_url_cannot() {
     // A URL that already names its account has nothing to ask the page for.
     let profile = Url::parse("https://www.youtube.com/@Veritasium/videos").unwrap();
     assert_eq!(
-        analyze_page(page.into(), &profile, &profile, None, false).publisher,
+        analyze_page(page.into(), &profile, &profile, None, false, false).publisher,
         None
+    );
+
+    let dated = r#"<html><head><meta property="article:published_time" content="2023-07-01T12:00:00Z"></head></html>"#;
+    assert_eq!(
+        analyze_page(dated.into(), &profile, &profile, None, false, false).published,
+        None
+    );
+    assert_eq!(
+        analyze_page(dated.into(), &profile, &profile, None, false, true)
+            .published
+            .unwrap()
+            .to_rfc3339(),
+        "2023-07-01T12:00:00+00:00"
     );
 }
 
@@ -1688,4 +1702,145 @@ async fn light_remote_defaults_fetch_only_the_feed_and_keep_preview_urls() {
     );
     feed.assert_calls_async(2).await;
     unused.assert_calls_async(0).await;
+}
+
+#[tokio::test]
+async fn newer_articles_are_captured_before_an_older_page_rate_limits_the_origin() {
+    crate::http::install_crypto_provider();
+    let server = MockServer::start_async().await;
+    server
+        .mock_async(|when, then| {
+            when.path("/feed");
+            then.status(200)
+                .header("content-type", "application/rss+xml")
+                .body(format!(
+                    "<rss version='2.0'><channel><title>Blog</title><link>{}</link><description>Blog</description><item><title>New article</title><link>{}</link><pubDate>Wed, 02 Sep 2026 10:00:00 GMT</pubDate></item><item><title>Old article</title><link>{}</link><pubDate>Tue, 01 Sep 2026 10:00:00 GMT</pubDate></item></channel></rss>",
+                    server.url("/"), server.url("/new"), server.url("/old")
+                ));
+        })
+        .await;
+    let new = server
+        .mock_async(|when, then| {
+            when.path("/new");
+            then.status(200).header("content-type", "text/html").body(
+                "<article><h1>New article</h1><p>The complete new article has enough useful prose to keep in the reader.</p><p>A second paragraph confirms this is the article, not a navigation card.</p></article>",
+            );
+        })
+        .await;
+    let old = server
+        .mock_async(|when, then| {
+            when.path("/old");
+            then.status(429);
+        })
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(root.path()));
+    let client = http::Client::new(&crate::config::FetchConfig {
+        retries: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let configured = Source {
+        engine: Engine::Feed {
+            url: Url::parse(&server.url("/feed")).unwrap(),
+        },
+        images: crate::config::ImagePolicy::Remote,
+        documents: crate::config::DocumentPolicy::Remote,
+        ..source()
+    };
+    let opts = Options {
+        article_concurrency: 1,
+        ..options()
+    };
+    fetch_one(
+        &configured,
+        FetchOneContext {
+            store: &store,
+            store_root: root.path(),
+            client: &client,
+            cache_dir: cache.path(),
+            options: &opts,
+            article_failures: &ArticleFailures::default(),
+            state_policy: StatePolicy::PersistentBranch,
+        },
+    )
+    .await
+    .unwrap();
+    let items = store.items().unwrap();
+    let newest = items
+        .iter()
+        .find(|item| item.front.title == "New article")
+        .unwrap();
+    assert!(
+        newest.body.contains("complete new article"),
+        "{}",
+        newest.body
+    );
+    new.assert_calls_async(1).await;
+    old.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn refresh_preserves_unique_stems_for_colliding_new_items() {
+    crate::http::install_crypto_provider();
+    let server = MockServer::start_async().await;
+    server
+        .mock_async(|when, then| {
+            when.path("/feed");
+            then.status(200)
+                .header("content-type", "application/rss+xml")
+                .body(format!(
+                    "<rss version='2.0'><channel><title>Blog</title><link>{}</link><description>Blog</description>\
+                    <item><title>Same title</title><link>{}</link><pubDate>Wed, 02 Sep 2026 10:00:00 GMT</pubDate><description>First post body</description></item>\
+                    <item><title>Same title</title><link>{}</link><pubDate>Wed, 02 Sep 2026 11:00:00 GMT</pubDate><description>Second post body</description></item>\
+                    </channel></rss>",
+                    server.url("/"),
+                    server.url("/first"),
+                    server.url("/second")
+                ));
+        })
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(root.path()));
+    let client = http::Client::new(&crate::config::FetchConfig {
+        retries: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let configured = Source {
+        engine: Engine::Feed {
+            url: Url::parse(&server.url("/feed")).unwrap(),
+        },
+        content: ContentMode::Light,
+        previews: crate::config::PreviewPolicy::Remote,
+        images: crate::config::ImagePolicy::Remote,
+        documents: crate::config::DocumentPolicy::Remote,
+        ..source()
+    };
+    let opts = Options {
+        refresh: true,
+        ..options()
+    };
+    fetch_one(
+        &configured,
+        FetchOneContext {
+            store: &store,
+            store_root: root.path(),
+            client: &client,
+            cache_dir: cache.path(),
+            options: &opts,
+            article_failures: &ArticleFailures::default(),
+            state_policy: StatePolicy::PersistentBranch,
+        },
+    )
+    .await
+    .unwrap();
+    let items = store.items().unwrap();
+    assert_eq!(
+        items.len(),
+        2,
+        "colliding new items must both be stored under --refresh"
+    );
 }

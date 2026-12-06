@@ -138,15 +138,12 @@
     "language": "en",
     "pwa": false,
     "title": "Reader",
-    "hermetic": false,
-    "preference_rules": {}
+    "hermetic": false
   },
   "title": "Reader",
   "head": {
     "title": "Reader",
     "meta": [],
-    "links": [],
-    "schema": null,
-    "bootstrap": "./assets/app/bootstrap.js"
+    "links": []
   }
 }

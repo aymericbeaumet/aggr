@@ -45,7 +45,8 @@ pub struct Compacted {
 }
 
 /// Resize to fit `policy.max_axis`, then encode: transparency keeps a PNG, everything else becomes
-/// JPEG. Decoding the result verifies the encode and yields the stored bytes' own dimensions.
+/// progressive JPEG. Decoding the result verifies the encode and yields the stored bytes' own
+/// dimensions.
 pub fn compact_image(image: &DynamicImage, policy: CompactPolicy) -> Result<Compacted> {
     let resized;
     let reduced = if image.width() > policy.max_axis || image.height() > policy.max_axis {
@@ -60,8 +61,8 @@ pub fn compact_image(image: &DynamicImage, policy: CompactPolicy) -> Result<Comp
     };
     let rgba = reduced.to_rgba8();
     let transparent = rgba.pixels().any(|pixel| pixel.0[3] != 255);
-    let mut bytes = Vec::new();
-    let extension = if transparent {
+    if transparent {
+        let mut bytes = Vec::new();
         image::codecs::png::PngEncoder::new_with_quality(
             &mut bytes,
             image::codecs::png::CompressionType::Best,
@@ -74,19 +75,52 @@ pub fn compact_image(image: &DynamicImage, policy: CompactPolicy) -> Result<Comp
             image::ExtendedColorType::Rgba8,
         )
         .context("encoding transparent compact image")?;
-        "png"
+        let decoded = image::load_from_memory(&bytes).context("verifying compact image")?;
+        Ok(Compacted {
+            bytes,
+            extension: "png",
+            decoded,
+        })
     } else {
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, policy.jpeg_quality)
-            .encode_image(&DynamicImage::ImageRgb8(reduced.to_rgb8()))
-            .context("encoding compact JPEG")?;
-        "jpg"
-    };
-    let decoded = image::load_from_memory(&bytes).context("verifying compact image")?;
-    Ok(Compacted {
-        bytes,
-        extension,
-        decoded,
-    })
+        progressive_image(reduced, policy.jpeg_quality).context("encoding compact progressive JPEG")
+    }
+}
+
+/// True when `bytes` is a JPEG whose start-of-frame marker is Progressive DCT (`SOF2`, `0xFF 0xC2`).
+pub(crate) fn is_progressive_jpeg(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return false;
+    }
+    let mut index = 2;
+    while index + 1 < bytes.len() {
+        if bytes[index] != 0xff {
+            return false;
+        }
+        while index < bytes.len() && bytes[index] == 0xff {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[index];
+        index += 1;
+        match marker {
+            0xc2 => return true,
+            0xc0 | 0xc1 | 0xc3 | 0xda | 0xd9 => return false,
+            0xd0..=0xd8 | 0x01 => continue,
+            _ => {
+                if index + 1 >= bytes.len() {
+                    return false;
+                }
+                let length = usize::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
+                if length < 2 || index + length > bytes.len() {
+                    return false;
+                }
+                index += length;
+            }
+        }
+    }
+    false
 }
 
 /// A progressive publication copy. Callers first exclude transparency, animation, profiles and
@@ -345,5 +379,20 @@ mod tests {
             Some(3)
         );
         assert_eq!(compacted.decoded.width(), 200);
+    }
+
+    #[test]
+    fn compact_image_encodes_opaque_images_as_progressive_jpeg() {
+        let image = DynamicImage::ImageRgba8(ImageBuffer::from_fn(200, 120, |x, y| {
+            Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+        }));
+        let compacted = compact_image(&image, CompactPolicy::archive()).unwrap();
+        assert_eq!(compacted.extension, "jpg");
+        assert!(is_progressive_jpeg(&compacted.bytes));
+        let mut baseline = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut baseline, 72)
+            .encode_image(&DynamicImage::ImageRgb8(image.to_rgb8()))
+            .unwrap();
+        assert!(!is_progressive_jpeg(&baseline));
     }
 }

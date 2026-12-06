@@ -160,7 +160,7 @@ impl Default for SiteConfig {
             indexing: false,
             build_max_bytes: 1_000_000_000,
             media_full_quality_days: 30,
-            media_image_format: MediaImageFormat::Original,
+            media_image_format: MediaImageFormat::ProgressiveJpeg,
             out: PathBuf::from("_site"),
             pwa: true,
             legacy_preferences: (),
@@ -1776,7 +1776,7 @@ media_download_strategy = "remote"
     }
 
     #[test]
-    fn progressive_jpeg_publication_is_an_explicit_site_option() {
+    fn progressive_jpeg_publication_is_the_default_site_option() {
         let progressive = Config::parse("[site]\nmedia_image_format = 'progressive-jpeg'\n");
         assert!(progressive.is_ok(), "{progressive:?}");
         let progressive = progressive.unwrap();
@@ -1787,9 +1787,10 @@ media_download_strategy = "remote"
         assert_eq!(progressive.defaults.media, MediaPolicy::Remote);
         assert_eq!(
             Config::default().site.media_image_format,
-            MediaImageFormat::Original
+            MediaImageFormat::ProgressiveJpeg
         );
-        assert!(Config::parse("[site]\nmedia_image_format = 'original'\n").is_ok());
+        let original = Config::parse("[site]\nmedia_image_format = 'original'\n").unwrap();
+        assert_eq!(original.site.media_image_format, MediaImageFormat::Original);
         assert!(Config::parse("[site]\nmedia_image_format = 'jpeg'\n").is_err());
     }
 

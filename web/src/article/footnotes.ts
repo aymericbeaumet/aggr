@@ -52,6 +52,9 @@ export function installFootnotes(region: HTMLElement, signal: AbortSignal): void
         if (!note || !note.getClientRects().length) return;
         if (event instanceof MouseEvent && (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
         event.preventDefault();
+        for (const marked of region.querySelectorAll(`[${ACTIVE}]`)) marked.removeAttribute(ACTIVE);
+        reference.closest('.footnote-ref, .citation-ref')?.setAttribute(ACTIVE, '');
+        note.setAttribute(ACTIVE, '');
         note.tabIndex = -1;
         note.focus({ preventScroll: true });
       },

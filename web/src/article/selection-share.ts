@@ -39,27 +39,52 @@ export function words(text: string): Word[] {
 }
 
 /** The article's text nodes laid end to end, and the words across them. */
-export type TextIndex = { text: string; nodes: Array<{ node: Text; start: number }>; words: Word[] };
+export type TextIndex = {
+  text: string;
+  nodes: Array<{ node: Text; start: number }>;
+  offsets: Map<Text, number>;
+  words: Word[];
+};
 
 export function indexText(root: Node): TextIndex {
   const walker = (root.ownerDocument ?? document).createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let text = '';
+  const parts: string[] = [];
+  let length = 0;
   const nodes: TextIndex['nodes'] = [];
+  const offsets = new Map<Text, number>();
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (!(node instanceof Text)) continue;
-    nodes.push({ node, start: text.length });
-    text += node.data;
+    nodes.push({ node, start: length });
+    offsets.set(node, length);
+    parts.push(node.data);
+    length += node.data.length;
   }
-  return { text, nodes, words: words(text) };
+  const text = parts.join('');
+  return { text, nodes, offsets, words: words(text) };
 }
 
 /** The words touched by the characters `from..to`, as a half-open word range; null for none. */
 export function wordRange(index: TextIndex, from: number, to: number): [number, number] | null {
-  if (to <= from) return null;
-  const start = index.words.findIndex((word) => word.end > from);
-  let end = index.words.length;
-  while (end > 0 && index.words[end - 1].start >= to) end -= 1;
-  return start < 0 || end <= start ? null : [start, end];
+  if (to <= from || !index.words.length) return null;
+  const list = index.words;
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (list[mid].end <= from) lo = mid + 1;
+    else hi = mid;
+  }
+  const start = lo;
+  if (start >= list.length) return null;
+  lo = start;
+  hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (list[mid].start < to) lo = mid + 1;
+    else hi = mid;
+  }
+  const end = lo;
+  return end <= start ? null : [start, end];
 }
 
 export type Located = { start: [Text, number]; end: [Text, number] };
@@ -77,14 +102,22 @@ export function locate(index: TextIndex, [first, last]: [number, number]): Locat
 
 /** The last text node whose start satisfies `where`: the one a character offset falls in. */
 function lastNode(index: TextIndex, where: (start: number) => boolean): TextIndex['nodes'][number] | undefined {
-  for (let at = index.nodes.length - 1; at >= 0; at -= 1) {
-    if (where(index.nodes[at].start)) return index.nodes[at];
+  let lo = 0;
+  let hi = index.nodes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (where(index.nodes[mid].start)) lo = mid + 1;
+    else hi = mid;
   }
-  return undefined;
+  return lo > 0 ? index.nodes[lo - 1] : undefined;
 }
 
 /** How far into the article's text `(node, offset)` is; null when it is not in the article. */
-function position(body: HTMLElement, node: Node, offset: number): number | null {
+function position(body: HTMLElement, index: TextIndex, node: Node, offset: number): number | null {
+  if (node instanceof Text) {
+    const start = index.offsets.get(node);
+    if (start !== undefined) return start + Math.min(offset, node.data.length);
+  }
   if (!body.contains(node)) return null;
   const probe = body.ownerDocument.createRange();
   try {
@@ -125,9 +158,10 @@ export function installSelectionShare(body: HTMLElement, signal: AbortSignal): v
     }
     const range = selection.getRangeAt(0);
     if (!reposition) {
-      const from = position(body, range.startContainer, range.startOffset);
-      const to = position(body, range.endContainer, range.endOffset);
-      const span = from === null || to === null ? null : wordRange(index(), from, to);
+      const current = index();
+      const from = position(body, current, range.startContainer, range.startOffset);
+      const to = position(body, current, range.endContainer, range.endOffset);
+      const span = from === null || to === null ? null : wordRange(current, from, to);
       if (!span) {
         toolbar.hide();
         return;

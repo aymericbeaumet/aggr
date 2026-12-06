@@ -112,8 +112,8 @@ Reserve the thumbnail's space before it loads and let rows without images use th
 The reader displays an inline ThumbHash preview immediately, including before scripts run;
 there is no placeholder network request or client decoder. The dominant color remains a fallback.
 It uses the same placeholders in lists, search, article media, and podcast covers. Preview
-URLs are content-addressed assets: lossless WebP by default, or eligible progressive JPEGs when
-`site.media_image_format = "progressive-jpeg"`.
+URLs are content-addressed assets: progressive JPEGs for opaque thumbnails and lossless WebP when
+transparency is present.
 
 ## Archived article images
 
@@ -142,9 +142,10 @@ and `fetchpriority="high"`; subsequent images use native lazy loading. Preserve
 `--image-preview`, `--image-placeholder`, and loading attributes when styling or post-processing the generated
 body.
 
-With `site.media_image_format = "progressive-jpeg"`, eligible locally retained still images instead
+By default (`site.media_image_format = "progressive-jpeg"`), eligible locally retained still images
 publish progressive JPEG masters and responsive copies, with `type="image/jpeg"` on the source.
-Conversion never changes archived originals or fetches remote resources. See
+Setting `site.media_image_format = "original"` publishes lossless WebP renditions and keeps the
+exact master. Conversion never changes archived originals or fetches remote resources. See
 [media configuration](sources.md#progressive-jpeg-publication) for eligibility and encoding defaults.
 
 Linked status badges keep compact intrinsic dimensions and never become article heroes or feed

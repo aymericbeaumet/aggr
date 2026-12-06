@@ -795,9 +795,11 @@ impl Fetcher {
 
     fn recently_failed(&self, request_url: &Url, source: &Source) -> bool {
         self.failure_path(request_url, source)
-            .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
+            .and_then(|path| {
+                let metadata = std::fs::metadata(&path).ok()?;
+                crate::cache::mark_used(&path);
+                metadata.modified().ok()?.elapsed().ok()
+            })
             .is_some_and(|age| age < Duration::from_secs(3600))
     }
 
@@ -833,7 +835,9 @@ impl Fetcher {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(path, b"retry after one hour\n");
+            if std::fs::write(&path, b"retry after one hour\n").is_ok() {
+                crate::cache::mark_used(&path);
+            }
         }
     }
 

@@ -185,14 +185,6 @@ pub(super) fn taxonomy_index(items: &[ItemCtx], taxonomy: Taxonomy) -> TaxonomyI
     TaxonomyIndex { terms, members }
 }
 
-pub(super) fn indexed_items(items: &[ItemCtx], indices: Option<&[usize]>) -> Vec<ItemCtx> {
-    indices
-        .into_iter()
-        .flatten()
-        .map(|&index| items[index].clone())
-        .collect()
-}
-
 /// Prepare a bounded feed once, then hand the same identity/order/content to every serializer.
 /// Article rendering is shared across every source, category, tag, and portable representation.
 pub(super) fn feed_items(

@@ -9,6 +9,7 @@ pub use aggr_ui_model::*;
 pub(super) struct Shared {
     pub site: ClientSite,
     pub build: ClientBuild,
+    pub preference_rules: std::collections::BTreeMap<&'static str, BootstrapRule>,
 }
 
 impl Shared {
@@ -19,7 +20,6 @@ impl Shared {
                 language: site.language.clone(),
                 pwa: site.pwa,
                 hermetic: site.hermetic,
-                preference_rules: site.preference_schema.bootstrap.clone(),
                 discussions: site.discussions.clone(),
                 entries: site.entry_shortcuts.clone(),
                 config_url: site
@@ -33,6 +33,7 @@ impl Shared {
                 app: build.app_version.clone(),
                 content: build.content_version.clone(),
             },
+            preference_rules: site.preference_schema.bootstrap.clone(),
         }
     }
 }
@@ -188,7 +189,12 @@ impl From<&ItemCtx> for ClientArticle {
                     data_url: preview.placeholder.data_url.clone(),
                 },
             }),
-            previous: item.previous_article.clone(),
+            previous: item
+                .previous_article
+                .as_ref()
+                .map(|previous| ClientNeighbor {
+                    url: previous.url.clone(),
+                }),
             next: item.next_article.clone(),
             recommended: item.recommended_articles.clone(),
         }

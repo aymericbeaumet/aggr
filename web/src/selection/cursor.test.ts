@@ -3,11 +3,20 @@ import { cursorKey, cursorRow, readCursor, stepIndex, writeCursor } from './curs
 
 class MemoryStore {
   private map = new Map<string, string>();
+  get length() {
+    return this.map.size;
+  }
+  key(index: number) {
+    return Array.from(this.map.keys())[index] ?? null;
+  }
   getItem(key: string) {
     return this.map.get(key) ?? null;
   }
   setItem(key: string, value: string) {
     this.map.set(key, value);
+  }
+  removeItem(key: string) {
+    this.map.delete(key);
   }
 }
 
@@ -39,6 +48,17 @@ describe('read and write', () => {
       },
     };
     expect(writeCursor(store, 'k', 'u')).toBe(false);
+  });
+
+  it('bounds cursor keys in storage without removing unrelated keys', () => {
+    const store = new MemoryStore();
+    store.setItem('other:key', 'keep');
+    for (let i = 0; i < 80; i++) {
+      expect(writeCursor(store, `aggr:list-cursor:%2F:page-${i}`, `https://x.test/items/${i}/`)).toBe(true);
+    }
+    expect(store.getItem('other:key')).toBe('keep');
+    expect(store.length).toBe(65);
+    expect(readCursor(store, 'aggr:list-cursor:%2F:page-79')).toBe('https://x.test/items/79/');
   });
 });
 

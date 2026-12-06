@@ -95,7 +95,8 @@ pub(super) async fn repair(
     let retries = CaptureRetries::new(context.cache_dir);
     let mut attempted = 0;
     let mut repaired = 0;
-    for path in paths {
+    // Archive paths sort oldest-first; spend the per-run repair cap on the newest documents.
+    for path in paths.iter().rev() {
         let item = context.store.read_item(path)?;
         if item.front.source != source.slug
             || item.front.replicated_at.is_some()

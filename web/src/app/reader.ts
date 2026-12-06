@@ -64,12 +64,22 @@ export function startReader(doc: Document = document, win: Window = window): voi
       const response = await fetch(new URL('updates.json', root).href, { cache: 'no-store', signal });
       const run = response.headers.get('x-aggr-dev-run');
       const revision = response.headers.get('x-aggr-dev-revision');
-      if (!previewEvents && run && revision) {
+      if ((!previewEvents || previewEvents.readyState === EventSource.CLOSED) && run && revision) {
+        previewEvents?.close();
         const endpoint = new URL('__aggr/reload', root);
         endpoint.searchParams.set('run', run);
         endpoint.searchParams.set('revision', revision);
-        previewEvents = new EventSource(endpoint);
-        previewEvents.onmessage = () => win.location.reload();
+        const events = new EventSource(endpoint);
+        events.onmessage = () => win.location.reload();
+        // A supervisor 503 during Rust rebuild closes EventSource permanently; release it so the
+        // next poll reconnects once the replacement worker answers.
+        events.onerror = () => {
+          if (events.readyState === EventSource.CLOSED && previewEvents === events) {
+            events.close();
+            previewEvents = null;
+          }
+        };
+        previewEvents = events;
         win.addEventListener('pagehide', () => previewEvents?.close(), { once: true });
       }
       return response.ok ? response.json() : null;
