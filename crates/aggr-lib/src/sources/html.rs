@@ -334,6 +334,83 @@ fn collect_articles(value: &Value, page_url: &Url, out: &mut Vec<RawItem>) {
     }
 }
 
+/// Explicit document-level publication timestamp from `<meta>` tags or JSON-LD `datePublished`.
+/// Conservative on purpose: ignores body prose and arbitrary `<time>` tags so undated essays are
+/// never stamped with an unrelated date.
+pub(crate) fn document_published(document: &Html) -> Option<DateTime<Utc>> {
+    use chrono::Datelike as _;
+    const META_KEYS: &[&str] = &[
+        "article:published_time",
+        "og:article:published_time",
+        "datepublished",
+        "dc.date.issued",
+        "dcterms.created",
+        "citation_publication_date",
+        "parsely-pub-date",
+        "sailthru.date",
+    ];
+    let plausible = |date: DateTime<Utc>| (date.year() >= 1970).then_some(date);
+    if let Ok(metas) = Selector::parse("meta[content]") {
+        for meta in document.select(&metas) {
+            let key = meta
+                .value()
+                .attr("property")
+                .or_else(|| meta.value().attr("name"))
+                .map(|value| value.trim().to_ascii_lowercase());
+            let Some(key) = key else {
+                continue;
+            };
+            if META_KEYS.contains(&key.as_str())
+                && let Some(content) = meta.value().attr("content")
+                && let Some(date) = parse_date(content, None).and_then(plausible)
+            {
+                return Some(date);
+            }
+        }
+    }
+    if let Ok(scripts) = Selector::parse("script[type='application/ld+json']") {
+        for script in document.select(&scripts) {
+            let body = script.text().collect::<String>();
+            if let Ok(value) = serde_json::from_str::<Value>(&body)
+                && let Some(date) = json_ld_published(&value).and_then(plausible)
+            {
+                return Some(date);
+            }
+        }
+    }
+    None
+}
+
+fn json_ld_published(value: &Value) -> Option<DateTime<Utc>> {
+    match value {
+        Value::Array(values) => values.iter().find_map(json_ld_published),
+        Value::Object(object) => {
+            if document_type(object.get("@type"))
+                && let Some(date) =
+                    string(object.get("datePublished")).and_then(|raw| parse_date(raw, None))
+            {
+                return Some(date);
+            }
+            object
+                .values()
+                .filter(|nested| nested.is_array() || nested.is_object())
+                .find_map(json_ld_published)
+        }
+        _ => None,
+    }
+}
+
+fn document_type(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(kind)) => matches!(
+            kind.as_str(),
+            "Article" | "BlogPosting" | "NewsArticle" | "ScholarlyArticle" | "Report" | "WebPage"
+        ),
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| document_type(Some(kind))),
+        _ => false,
+    }
+}
+
 fn article_type(value: Option<&Value>) -> bool {
     match value {
         Some(Value::String(kind)) => {
@@ -472,6 +549,41 @@ pub fn parse_date(raw: &str, format: Option<&str>) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_published_reads_explicit_meta_and_json_ld_dates() {
+        let meta = Html::parse_document(
+            r#"<!doctype html><html><head><meta property="article:published_time" content="2023-10-12T08:30:00Z"></head><body><p>Body</p></body></html>"#,
+        );
+        assert_eq!(
+            document_published(&meta).unwrap().to_rfc3339(),
+            "2023-10-12T08:30:00+00:00"
+        );
+        let ld = Html::parse_document(
+            r#"<!doctype html><html><head><script type="application/ld+json">{"@graph":[{"@type":"Organization","name":"Ex"},{"@type":"BlogPosting","datePublished":"2022-05-04"}]}</script></head><body></body></html>"#,
+        );
+        assert_eq!(
+            document_published(&ld)
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string(),
+            "2022-05-04"
+        );
+        let dc = Html::parse_document(
+            r#"<!doctype html><html><head><meta name="DC.date.issued" content="2021-03-19"></head><body></body></html>"#,
+        );
+        assert_eq!(
+            document_published(&dc)
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string(),
+            "2021-03-19"
+        );
+        let bogus = Html::parse_document(
+            r#"<!doctype html><html><head><meta property="article:published_time" content="1900-01-01"></head><body><p>March 2006</p></body></html>"#,
+        );
+        assert_eq!(document_published(&bogus), None);
+    }
 
     const PAGE: &str = r#"<!doctype html><html><head><title>News</title>
 <link rel="alternate" type="application/atom+xml" href="/atom.xml"></head><body>

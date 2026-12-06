@@ -141,6 +141,70 @@ pub struct Window {
     pub rendered: Vec<usize>,
 }
 
+/// More than this many undated items from one source sharing the same `first_seen` second signal a
+/// historical archive import (such as first subscribing to an undated RSS feed) rather than newly
+/// published posts.
+const BULK_UNDATED_BATCH_LIMIT: usize = 5;
+
+fn is_undated(item: &Item) -> bool {
+    item.front.published.is_none() && item.front.updated.is_none()
+}
+
+fn bulk_undated_batches(items: &[Item]) -> std::collections::BTreeSet<(String, i64)> {
+    let mut counts = BTreeMap::<(&str, i64), usize>::new();
+    for item in items {
+        if is_undated(item) {
+            *counts
+                .entry((
+                    item.front.source.as_str(),
+                    item.front.first_seen.timestamp(),
+                ))
+                .or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count > BULK_UNDATED_BATCH_LIMIT)
+        .map(|((source, ts), _)| (source.to_string(), ts))
+        .collect()
+}
+
+fn is_bulk_undated(item: &Item, batches: &std::collections::BTreeSet<(String, i64)>) -> bool {
+    is_undated(item)
+        && !batches.is_empty()
+        && batches.iter().any(|(source, ts)| {
+            *ts == item.front.first_seen.timestamp() && source == item.front.source.as_str()
+        })
+}
+
+/// Split items (sorted newest first, with non-bulk items ahead of bulk undated archive imports)
+/// into the home-feed river. Bulk undated batches remain browsable in source/category/tag archives
+/// and search without burying recent dated posts; if excluding them would empty the home feed
+/// completely (for instance, a reader subscribed only to an undated archive), fall back to `window`.
+fn river_window(
+    items: &[Item],
+    batches: &std::collections::BTreeSet<(String, i64)>,
+    now: DateTime<Utc>,
+    max_items: usize,
+    max_age_days: u32,
+) -> Window {
+    let cutoff = now - Duration::days(i64::from(max_age_days));
+    let mut rendered = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if rendered.len() >= max_items {
+            break;
+        }
+        if !is_bulk_undated(item, batches) && item.created_at() >= cutoff {
+            rendered.push(index);
+        }
+    }
+    if !rendered.is_empty() || batches.is_empty() {
+        return Window { rendered };
+    }
+    let dates: Vec<_> = items.iter().map(Item::created_at).collect();
+    window(&dates, now, max_items, max_age_days)
+}
+
 /// Split items (sorted newest first, hidden already removed) into the recent feed and its tail.
 pub fn window(
     dates: &[DateTime<Utc>],
@@ -709,9 +773,11 @@ fn prepare_site(
     all_items = parallel::map(&all_items, |item| {
         Ok(dev::normalize_item(item, preparation_cache))
     })?;
+    let bulk_undated = bulk_undated_batches(&all_items);
     all_items.sort_by(|a, b| {
-        b.created_at()
-            .cmp(&a.created_at())
+        is_bulk_undated(a, &bulk_undated)
+            .cmp(&is_bulk_undated(b, &bulk_undated))
+            .then_with(|| b.created_at().cmp(&a.created_at()))
             .then_with(|| b.path.cmp(&a.path))
     });
     let source_by_slug: BTreeMap<&str, &SourceCtx> =
@@ -721,9 +787,9 @@ fn prepare_site(
         .map(|source| (source.slug.as_str(), source.discussions.as_slice()))
         .collect();
 
-    let dates: Vec<_> = all_items.iter().map(Item::created_at).collect();
-    let window = window(
-        &dates,
+    let window = river_window(
+        &all_items,
+        &bulk_undated,
         info.now,
         config.site.max_items,
         config.site.max_age_days,
@@ -1744,6 +1810,79 @@ mod tests {
                 rendered: vec![0, 1, 2],
             }
         );
+    }
+
+    #[test]
+    fn bulk_undated_imports_do_not_bury_recent_river_items() {
+        let import_time = day(10);
+        let make = |source: &str,
+                    slug: &str,
+                    published: Option<DateTime<Utc>>,
+                    first_seen: DateTime<Utc>| Item {
+            path: format!("items/{source}/2026/09/{slug}"),
+            front: crate::model::FrontMatter {
+                title: slug.into(),
+                source: source.into(),
+                published,
+                first_seen,
+                ..Default::default()
+            },
+            body: "Body.".into(),
+        };
+        let mut items: Vec<Item> = (0..8)
+            .map(|i| make("essays", &format!("old-{i:02}"), None, import_time))
+            .collect();
+        // A later sync discovering one new undated essay from the same source stays in the river.
+        items.push(make(
+            "essays",
+            "brand-new-essay",
+            None,
+            import_time + Duration::hours(2),
+        ));
+        // A dated article from yesterday must stay ahead of the 8-item undated backfill.
+        items.push(make("news", "dated-story", Some(day(9)), day(9)));
+        // A batch of 8 dated articles sharing the same timestamp is never treated as undated bulk.
+        for i in 0..8 {
+            items.push(make(
+                "digest",
+                &format!("dated-{i:02}"),
+                Some(day(8)),
+                import_time,
+            ));
+        }
+
+        let batches = bulk_undated_batches(&items);
+        items.sort_by(|a, b| {
+            is_bulk_undated(a, &batches)
+                .cmp(&is_bulk_undated(b, &batches))
+                .then_with(|| b.created_at().cmp(&a.created_at()))
+                .then_with(|| b.path.cmp(&a.path))
+        });
+        let w = river_window(&items, &batches, import_time + Duration::hours(3), 50, 30);
+        let river_titles: Vec<&str> = w
+            .rendered
+            .iter()
+            .map(|&index| items[index].front.title.as_str())
+            .collect();
+        assert_eq!(river_titles[0], "brand-new-essay");
+        assert_eq!(river_titles[1], "dated-story");
+        assert_eq!(river_titles.len(), 10);
+        assert!(river_titles.iter().all(|title| !title.starts_with("old-")));
+        // All 8 undated essays remain in the sorted archive list behind the dated items.
+        assert_eq!(items.len(), 18);
+        assert!(
+            items[10..]
+                .iter()
+                .all(|item| item.front.title.starts_with("old-"))
+        );
+
+        // An archive containing only a bulk undated batch still renders on the home page.
+        let only_bulk: Vec<Item> = (0..8)
+            .map(|i| make("essays", &format!("solo-{i:02}"), None, import_time))
+            .collect();
+        let solo_batches = bulk_undated_batches(&only_bulk);
+        let solo = river_window(&only_bulk, &solo_batches, import_time, 50, 30);
+        assert_eq!(solo.rendered.len(), 8);
     }
 
     #[test]

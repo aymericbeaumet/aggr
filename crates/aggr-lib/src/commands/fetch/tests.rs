@@ -393,7 +393,7 @@ fn one_parse_yields_every_page_derived_fact() {
 <aside><label>Shape<select></select></label><input type="range"><button>Reset</button></aside>
 <script src="/vendor/three.js"></script></body></html>"#
     );
-    let analysis = analyze_page(page.clone(), &page_url, &page_url, Some(audio), true);
+    let analysis = analyze_page(page.clone(), &page_url, &page_url, Some(audio), true, false);
     assert_eq!(analysis.duration, Some(1671));
     assert_eq!(analysis.publisher, None);
     assert!(analysis.interactive);
@@ -423,6 +423,7 @@ fn one_parse_yields_every_page_derived_fact() {
         &page_url,
         None,
         false,
+        false,
     );
     assert_eq!(plain.duration, None);
     assert_eq!(plain.publisher, None);
@@ -435,7 +436,7 @@ fn one_parse_yields_every_page_derived_fact() {
 fn a_watch_page_names_the_channel_its_own_url_cannot() {
     let page = r#"<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abc","channelId":"UC123"},"microformat":{"playerMicroformatRenderer":{"ownerProfileUrl":"http://www.youtube.com/@Veritasium","lengthSeconds":"600"}}};</script>"#;
     let watch = Url::parse("https://www.youtube.com/watch?v=abc").unwrap();
-    let analysis = analyze_page(page.into(), &watch, &watch, None, false);
+    let analysis = analyze_page(page.into(), &watch, &watch, None, false, false);
     assert_eq!(
         analysis.publisher.as_deref(),
         Some("https://www.youtube.com/@Veritasium")
@@ -445,8 +446,21 @@ fn a_watch_page_names_the_channel_its_own_url_cannot() {
     // A URL that already names its account has nothing to ask the page for.
     let profile = Url::parse("https://www.youtube.com/@Veritasium/videos").unwrap();
     assert_eq!(
-        analyze_page(page.into(), &profile, &profile, None, false).publisher,
+        analyze_page(page.into(), &profile, &profile, None, false, false).publisher,
         None
+    );
+
+    let dated = r#"<html><head><meta property="article:published_time" content="2023-07-01T12:00:00Z"></head></html>"#;
+    assert_eq!(
+        analyze_page(dated.into(), &profile, &profile, None, false, false).published,
+        None
+    );
+    assert_eq!(
+        analyze_page(dated.into(), &profile, &profile, None, false, true)
+            .published
+            .unwrap()
+            .to_rfc3339(),
+        "2023-07-01T12:00:00+00:00"
     );
 }
 

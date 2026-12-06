@@ -779,8 +779,10 @@ async fn fetch_one_inner(
                             alt: Some(raw.title.clone()),
                         });
                     }
+                    let had_date = raw.published.is_some() || raw.updated.is_some();
                     let (mut raw, kind) =
                         heavy_content(&raw, source, client, cache_dir, article_failures).await;
+                    let redated = !had_date && raw.published.is_some() && existing_path.is_none();
                     if known {
                         raw.preview = None;
                         raw.images.clear();
@@ -934,14 +936,24 @@ async fn fetch_one_inner(
                         raw.remote_preview = None;
                     }
                     let (raw, mut planned) = prepare_item(raw, source, options, kind).await?;
-                    planned.stem = stem;
-                    Ok::<_, anyhow::Error>((raw, planned, keys, known, existing_path))
+                    if !redated {
+                        planned.stem = stem;
+                    }
+                    Ok::<_, anyhow::Error>((raw, planned, keys, known, existing_path, redated))
                 })
                 .buffer_unordered(options.article_concurrency);
             while let Some(result) = enriched.next().await {
-                let (raw, mut planned, keys, known, existing_path) = result?;
+                let (raw, mut planned, keys, known, existing_path, redated) = result?;
                 if let Some(existing_path) = existing_path.as_deref() {
                     use_existing_path(&mut planned, existing_path)?;
+                } else if redated {
+                    let identity = keys.first().map(String::as_str).unwrap_or(&raw.link);
+                    let dir = planned.dir.clone();
+                    planned.stem = unique_stem(&planned.stem, identity, |candidate| {
+                        store.stem_exists(&dir, candidate)
+                            || taken.contains(&(dir.clone(), candidate.to_string()))
+                    });
+                    taken.insert((dir, planned.stem.clone()));
                 }
                 if planned.html.is_some() {
                     planned.front.html = Some(format!("{}.html", planned.stem));
@@ -1117,6 +1129,8 @@ struct PageAnalysis {
     duration: Option<u64>,
     /// The account that published the page, when its URL does not already name one.
     publisher: Option<String>,
+    /// Document-level publication date recovered only when the feed entry carried no date.
+    published: Option<DateTime<Utc>>,
     interactive: bool,
     candidates: preview::HtmlCandidateGroups,
     /// ActivityPub representations worth a discovery request; empty for ordinary articles.
@@ -1131,6 +1145,7 @@ fn analyze_page(
     requested: &url::Url,
     audio: Option<&str>,
     wants_candidates: bool,
+    needs_published: bool,
 ) -> PageAnalysis {
     // Lazy and responsive image sources are promoted into `src` before parsing, as the preview
     // candidate scan expects; the other checks read elements that pass leaves untouched.
@@ -1143,6 +1158,11 @@ fn analyze_page(
     };
     let duration = recording_duration(&page, &document, media_url, audio);
     let publisher = page_publisher(&page, media_url);
+    let published = if needs_published {
+        sources::html::document_published(&document)
+    } else {
+        None
+    };
     let interactive = crate::site::interactive::mentions_interactive_markup(&page)
         && crate::site::interactive::is_interactive_document_in(&document);
     let candidates = if wants_candidates {
@@ -1159,6 +1179,7 @@ fn analyze_page(
         page,
         duration,
         publisher,
+        published,
         interactive,
         candidates,
         activity_alternates,
@@ -1295,6 +1316,7 @@ async fn heavy_content(
     let mut interactive = false;
     let mut duration = None;
     let mut publisher = None;
+    let mut page_published = None;
     let mut thread_link = None;
     let mut subscription_required = false;
     let mut archive_provenance = None;
@@ -1383,6 +1405,7 @@ async fn heavy_content(
             .and_then(serde_yaml_ng::Value::as_str)
             .map(str::to_owned);
         let requested = url.clone();
+        let needs_published = raw.published.is_none() && raw.updated.is_none();
         let (response, analysis) = tokio::task::spawn_blocking(move || {
             let analysis = analyze_page(
                 response.html_text(),
@@ -1390,6 +1413,7 @@ async fn heavy_content(
                 &requested,
                 audio.as_deref(),
                 wants_candidates,
+                needs_published,
             );
             (response, analysis)
         })
@@ -1397,6 +1421,7 @@ async fn heavy_content(
         .context("analysing the original page")?;
         duration = analysis.duration;
         publisher = analysis.publisher;
+        page_published = analysis.published;
         interactive = analysis.interactive;
         if wants_candidates {
             page_candidates = analysis.candidates;
@@ -1513,6 +1538,9 @@ async fn heavy_content(
         // supplies what it knows about media and duration.
         Ok(None) => {
             let mut enriched = raw.clone();
+            if enriched.published.is_none() && enriched.updated.is_none() {
+                enriched.published = page_published;
+            }
             if subscription_required {
                 enriched
                     .extra
@@ -1545,6 +1573,9 @@ async fn heavy_content(
         }
         Ok(Some(extracted)) => {
             let mut enriched = raw.clone();
+            if enriched.published.is_none() && enriched.updated.is_none() {
+                enriched.published = page_published;
+            }
             for key in [
                 "subscription_required",
                 "archive_lookup_url",
