@@ -52,13 +52,33 @@ pub(crate) fn from_hash(encoded: &str) -> Result<Placeholder> {
         (1..=32).contains(&width) && (1..=32).contains(&height),
         "invalid ThumbHash dimensions"
     );
+    let rgba = pixels.as_chunks::<4>().0;
+    let opaque = rgba.iter().all(|px| px[3] == u8::MAX);
     let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png).write_image(
-        &pixels,
-        width as u32,
-        height as u32,
-        image::ExtendedColorType::Rgba8,
-    )?;
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Best,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    if opaque {
+        let mut rgb = Vec::with_capacity(rgba.len() * 3);
+        for px in rgba {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        encoder.write_image(
+            &rgb,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgb8,
+        )?;
+    } else {
+        encoder.write_image(
+            &pixels,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgba8,
+        )?;
+    }
     Ok(Placeholder {
         hash: STANDARD.encode(hash),
         data_url: format!("{PREFIX}{}", STANDARD.encode(png)),

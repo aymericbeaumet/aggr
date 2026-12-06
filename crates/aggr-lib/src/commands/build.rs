@@ -18,15 +18,25 @@ use crate::store::Store;
 pub async fn sync_and_run(project: &Project, args: &BuildArgs) -> Result<()> {
     validate_args(project, args)?;
     let started = std::time::Instant::now();
-    let discussions = if !args.is_offline() {
-        super::sync::run(project, &crate::cli::SyncArgs::default()).await?
-    } else {
-        None
-    };
-    let sync_seconds = started.elapsed().as_secs_f64();
-    run_prevalidated(project, args, discussions, sync_seconds)
-        .await
-        .map(|_| ())
+    let result = async {
+        let discussions = if !args.is_offline() {
+            super::sync::run_without_cache_trim(project, &crate::cli::SyncArgs::default()).await?
+        } else {
+            None
+        };
+        let sync_seconds = started.elapsed().as_secs_f64();
+        run_prevalidated(project, args, discussions, sync_seconds)
+            .await
+            .map(|_| ())
+    }
+    .await;
+    if result.is_err()
+        && let Ok(cache_dir) = project.build_cache_dir()
+        && cache_dir.exists()
+    {
+        trim_cache(&cache_dir, &project.config.cache);
+    }
+    result
 }
 
 /// Validate before the dispatcher cleans output or acquires the archive's write lock.

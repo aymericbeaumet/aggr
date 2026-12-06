@@ -55,7 +55,12 @@ impl Receipt {
         if metadata.len() != self.version.len() as u64 {
             return Ok(false);
         }
-        Ok(fs::read(&self.path).context("reading source parser receipt")? == self.version)
+        let matched =
+            fs::read(&self.path).context("reading source parser receipt")? == self.version;
+        if matched {
+            crate::cache::mark_used(&self.path);
+        }
+        Ok(matched)
     }
 
     /// Called only after the source transaction succeeds; failed sources must retry parsing.
@@ -76,6 +81,7 @@ impl Receipt {
         temporary
             .persist(&self.path)
             .context("publishing feed parser receipt")?;
+        crate::cache::mark_used(&self.path);
         Ok(())
     }
 }

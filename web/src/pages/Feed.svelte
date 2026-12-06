@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { ClientList } from '@aggr-model/ClientList';
   import type { ClientPage } from '@aggr-model/ClientPage';
-  import type { ClientRow } from '@aggr-model/ClientRow';
   import ListHead from '../feed/ListHead.svelte';
   import Pager from '../feed/Pager.svelte';
   import Row from '../feed/Row.svelte';
@@ -15,7 +14,7 @@
   import { search } from '../state/search.svelte';
   import { selection } from '../state/selection.svelte';
   import { badges } from '../updates/badges';
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
 
   let { page, list }: { page: ClientPage; list: ClientList } = $props();
 
@@ -34,13 +33,18 @@
   );
   const hidden = (index: number) => slicing !== null && (index < slicing.start || index >= slicing.end);
   const visible = $derived(slicing ? list.rows.slice(slicing.start, slicing.end) : list.rows);
+  // Pre-resolve row URLs once per list/root so j/k cursor movement and badge updates stay O(1).
+  const rowUrls = $derived(
+    shown.root ? list.rows.map((row) => new URL(sitePath(row.url), shown.root).href) : [],
+  );
+  const markedSet = $derived(fresh.marked.length > 0 ? new Set(fresh.marked) : null);
   // The cursor is remembered by the item page's absolute URL, which only the app can resolve.
   // Hidden behind results, the feed holds no cursor: the results have it.
-  const selected = (row: ClientRow) =>
-    !searching && selection.url !== null && shown.root !== '' && selection.url === new URL(sitePath(row.url), shown.root).href;
+  const selected = (index: number) =>
+    !searching && selection.url !== null && rowUrls[index] === selection.url;
   // An entry that arrived since this session last saw the feed, lit until the rows are replaced.
-  const marked = (row: ClientRow) =>
-    fresh.marked.length > 0 && shown.root !== '' && fresh.marked.includes(new URL(sitePath(row.url), shown.root).href);
+  const marked = (index: number) =>
+    markedSet !== null && markedSet.has(rowUrls[index]);
 
   // A different slice of the list is a different set of rows: the cursor belongs on one of them,
   // unless the results have it; clearing the query hands it back.
@@ -72,6 +76,8 @@
     return () => untrack(() => search.leave());
   });
 
+  onMount(() => () => selection.clear());
+
   // The stylesheet's own mark for a live query, on the body the navigation keeps in sync.
   $effect(() => {
     document.body.toggleAttribute('data-searching', searching);
@@ -85,7 +91,7 @@
 <div data-static-feed hidden={searching}>
 {#if list.rows.length}
 <ol class="rows" role="list" start={offset + 1} style="--rank-indent: {indent}ch">
-{#each list.rows as row, index (row.path)}<Row {row} rank={offset + index + 1} base={page.base}  language={page.site.language} hidden={hidden(index)} selected={selected(row)} fresh={marked(row)} />{/each}
+{#each list.rows as row, index (row.path)}<Row {row} rank={offset + index + 1} base={page.base}  language={page.site.language} hidden={hidden(index)} selected={selected(index)} fresh={marked(index)} />{/each}
 </ol>
 {:else}
 <p class="empty">Nothing here yet.</p>

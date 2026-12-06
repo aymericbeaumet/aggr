@@ -4,27 +4,26 @@
   // A picture rides in the bar; audio stays clipped and the bar shows its artwork.
   // Idle, including on the server, it renders nothing, so the static page is unchanged.
   import { page } from '../state/page.svelte';
-  import { clock } from '../media/timing';
   import {
     cardInView,
     cycleSpeed,
     dismiss,
+    formatClock as clock,
     mutePlayback,
+    nowPlaying,
     placeVisual,
     seekPlayback,
     skipPlayback,
-    subscribe,
     togglePlayback,
     volumePlayback,
     watchOnScreen,
-    type Session,
-  } from '../media/now-playing';
+  } from '../state/now-playing.svelte';
 
-  let session = $state<Session | null>(null);
+  const session = $derived(nowPlaying.session);
   let onScreen = $state(false);
   // Separate from `session`: the picture effect must not re-run on every elapsed-time tick.
   // Re-running it cancels the glide and starts another, which reads as the player reloading.
-  let visual = $state(false);
+  const visual = $derived(Boolean(session?.visual));
   let bar = $state<HTMLElement | null>(null);
   let stage = $state<HTMLElement | null>(null);
   let seek = $state<HTMLInputElement | null>(null);
@@ -34,16 +33,8 @@
 
   $effect(() => {
     if (typeof document === 'undefined') return;
-    return subscribe((next) => {
-      session = next;
-      visual = Boolean(next?.visual);
-      onScreen = next ? cardInView(next.episode.src) : false;
-    });
-  });
-
-  $effect(() => {
-    if (typeof document === 'undefined') return;
     const src = session?.episode.src;
+    onScreen = src ? cardInView(src) : false;
     // Navigation replaces the card after this bar has already subscribed. Look again.
     void page.href;
     if (!src) return;

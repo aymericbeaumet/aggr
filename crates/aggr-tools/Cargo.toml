@@ -10,7 +10,7 @@ description = "Native development and release tools for aggr"
 [dependencies]
 aggr-ui-build = { path = "../aggr-ui-build", version = "0.1.0" }
 aggr-ui-model = { path = "../aggr-ui-model", version = "0.1.0", features = ["typescript"] }
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -21,7 +21,7 @@ flate2 = "1.1.11"
 futures-util = "0.3.34"
 hex = "0.4.3"
 http-body-util = "0.1.5"
-hyper = { version = "1.12.0", features = ["client", "http1", "server"] }
+hyper = { version = "1.13.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 notify = "9.0.0"
 regex = "1.13.2"
@@ -30,12 +30,8 @@ rquickjs = "0.14.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sha2 = "0.11.1"
+sha2 = "0.11.2"
 tempfile = "3.27.0"
 tar = "0.4.46"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "net", "signal", "sync", "time"] }
-toml = "1.2.2"
 walkdir = "2.5.1"
-
-[dev-dependencies]
-httpmock = "0.9.0"

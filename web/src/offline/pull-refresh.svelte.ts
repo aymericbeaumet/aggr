@@ -106,9 +106,10 @@ export function installPullRefresh({ enabled, refresh, doc = document, win = win
     stopMoving();
     if (paintFrame !== null) win.cancelAnimationFrame(paintFrame);
     if (refreshFrame !== null) win.cancelAnimationFrame(refreshFrame);
-    win.clearTimeout(settlingTimer);
+    if (settlingTimer !== undefined) win.clearTimeout(settlingTimer);
     paintFrame = refreshFrame = null;
     settlingTimer = undefined;
+    if (pull.phase === 'idle' && distance === 0) return;
     distance = 0;
     phase('idle');
     indicator?.style.removeProperty('transform');
@@ -133,9 +134,11 @@ export function installPullRefresh({ enabled, refresh, doc = document, win = win
     if (target.closest('a,button,input,textarea,select,label,summary,audio,video,iframe,object,embed,canvas,pre,table,[contenteditable],[role="slider"],[data-no-pull-refresh],[data-site-navigation]')) return true;
     // A nested scroller owns the whole gesture, including overscroll at either end.
     for (let node: Element | null = target; node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+      const canY = node.scrollHeight > node.clientHeight + 1;
+      const canX = node.scrollWidth > node.clientWidth + 1;
+      if (!canY && !canX) continue;
       const style = win.getComputedStyle(node);
-      if ((node.scrollHeight > node.clientHeight + 1 && /^(auto|scroll)$/.test(style.overflowY)) ||
-          (node.scrollWidth > node.clientWidth + 1 && /^(auto|scroll)$/.test(style.overflowX))) return true;
+      if ((canY && /^(auto|scroll)$/.test(style.overflowY)) || (canX && /^(auto|scroll)$/.test(style.overflowX))) return true;
     }
     return false;
   };

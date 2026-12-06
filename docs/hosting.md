@@ -5,11 +5,11 @@ static-host agnostic. GitHub is the turnkey path, not a requirement.
 
 ## Installing the binary
 
-Install the v3.0.1 binary with
+Install the v3.1.0 binary with
 [mise's GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html):
 
 ```sh
-mise use -g github:aymericbeaumet/aggr@3.0.1
+mise use -g github:aymericbeaumet/aggr@3.1.0
 aggr --version
 ```
 
@@ -25,8 +25,8 @@ release's `SHA256SUMS`, and put the extracted `aggr` executable on your `PATH`. 
 are available for Linux, macOS, and Windows on amd64 and arm64. Change the version after reviewing
 the [migration guide](sources.md#upgrading-from-112-to-20) when moving between major releases.
 
-The release also has publication jobs for Homebrew and crates.io. Check their status for the
-selected tag before using these channels. See the [release pipeline](distribution.md).
+On macOS and Linux, use `brew install aymericbeaumet/tap/aggr` once the tag's Homebrew workflow
+passes. See the [release pipeline](distribution.md).
 
 ## Adding aggr to an existing GitHub repository
 
@@ -96,6 +96,13 @@ The reusable workflow already serializes sync and Pages deployment across schedu
 push-triggered runs. Its [concurrency group](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 keeps one active run and one pending run; newer arrivals replace the pending run. Extra caller
 concurrency or duplicate scheduled workflow files are unnecessary for that protection.
+
+For Pages, the workflow deploys the artifact ID returned by the upload. GitHub can finish
+an upload before the artifact appears in a name lookup. Each run attempt gets its own
+artifact, and the workflow reports the site URL once Pages confirms deployment.
+Storage reports and cache saves are best effort after the site passes its size
+check. If the workflow times out reading the status of an accepted deployment,
+Pages can still finish publishing it. Check the deployment before starting another run.
 
 When diagnosing freshness, compare gaps between successful deployments, including the longest
 gap, over complete days. Workflow creation time modulo the cron interval measures only a phase:

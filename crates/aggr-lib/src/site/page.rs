@@ -11,7 +11,7 @@ use super::client::{
 };
 use super::context::{BuildCtx, CategoryCtx, ItemCtx, PageCtx, SiteCtx, SourceCtx};
 use super::render::Renderer;
-use super::{PreparedSite, outputs, paginate, relative_root, write};
+use super::{PreparedSite, outputs, relative_root};
 use crate::content;
 
 /// Shared prepared values; page requests only carry the directory groups they display.
@@ -45,7 +45,6 @@ pub(super) struct Pages<'a> {
     renderer: &'a Renderer,
     shared: SharedCtx,
     archive: &'a [ItemCtx],
-    per_page: usize,
 }
 
 pub(super) struct ListPage<'a> {
@@ -195,7 +194,7 @@ impl<'a> Pages<'a> {
         renderer: &'a Renderer,
         mut shared: SharedCtx,
         archive: &'a [ItemCtx],
-        per_page: usize,
+        _per_page: usize,
     ) -> Self {
         shared.client.site.assets = renderer.client_assets();
         Self {
@@ -203,31 +202,7 @@ impl<'a> Pages<'a> {
             renderer,
             shared,
             archive,
-            per_page,
         }
-    }
-
-    pub(super) fn write_list(
-        &self,
-        out: &Path,
-        page: ListPage<'_>,
-        sitemap_urls: &mut Vec<outputs::SitemapUrl>,
-    ) -> Result<usize> {
-        let pagination = paginate(page.prefix, page.list.len(), self.per_page);
-        for pager in &pagination {
-            let html = self.list(&page, pager)?;
-            if let Some(url) = self.site.absolute(&pager.path) {
-                sitemap_urls.push(outputs::SitemapUrl::new(
-                    url,
-                    page.list[pager.range.clone()]
-                        .iter()
-                        .map(archive_modified_at)
-                        .max(),
-                ));
-            }
-            write(&out.join(&pager.path).join("index.html"), html.as_bytes())?;
-        }
-        Ok(pagination.len())
     }
 
     pub(super) fn list_page(&self, list: &ListPage<'_>, pager: &super::Pager) -> PageCtx {
@@ -248,22 +223,40 @@ impl<'a> Pages<'a> {
         }
     }
 
-    pub(super) fn list_request(&self, list: &ListPage<'_>, pager: &super::Pager) -> RenderRequest {
+    pub(super) fn list_request_for_slice(
+        &self,
+        list: &ListPage<'_>,
+        pager: &super::Pager,
+        items: &[ItemCtx],
+    ) -> RenderRequest {
         let page = self.list_page(list, pager);
-        let items = &list.list[pager.range.clone()];
         let mut model =
             self.shared
                 .client
                 .list(&page, &pager.context, items, list.source, list.category);
-        model.head = self.head(&page, None, structured_data(self.site, &page, items, None));
+        model.head = self.head(&page, None);
         RenderRequest {
             page: model,
             body_html: String::new(),
+            bootstrap: Some(self.url(&page, "assets/app/bootstrap.js")),
+            preference_rules: Some(self.shared.client.preference_rules.clone()),
+            schema: structured_data(self.site, &page, items, None),
+            page_json: None,
         }
     }
 
-    pub(super) fn list(&self, list: &ListPage<'_>, pager: &super::Pager) -> Result<String> {
-        self.renderer.render_page(&self.list_request(list, pager))
+    pub(super) fn list_slice(
+        &self,
+        list: &ListPage<'_>,
+        pager: &super::Pager,
+        items: &[ItemCtx],
+    ) -> Result<String> {
+        self.renderer
+            .render_page(&self.list_request_for_slice(list, pager, items))
+    }
+
+    pub(super) fn list_request(&self, list: &ListPage<'_>, pager: &super::Pager) -> RenderRequest {
+        self.list_request_for_slice(list, pager, &list.list[pager.range.clone()])
     }
 
     pub(super) fn simple_page(&self, page: &SimplePage<'_>) -> PageCtx {
@@ -309,7 +302,7 @@ impl<'a> Pages<'a> {
         if matches!(simple.kind, "browse" | "sources" | "categories" | "tags") {
             model.page = ClientView::Directory(Box::new(self.directory(simple.kind)));
         }
-        model.head = self.head(&page, simple.item, schema);
+        model.head = self.head(&page, simple.item);
         let body_html = simple
             .item
             .and_then(|item| item.body_html.as_deref())
@@ -318,6 +311,10 @@ impl<'a> Pages<'a> {
         RenderRequest {
             page: model,
             body_html,
+            bootstrap: Some(self.url(&page, "assets/app/bootstrap.js")),
+            preference_rules: Some(self.shared.client.preference_rules.clone()),
+            schema,
+            page_json: None,
         }
     }
 
@@ -442,17 +439,10 @@ impl<'a> Pages<'a> {
         }))?)
     }
 
-    fn head(
-        &self,
-        page: &PageCtx,
-        item: Option<&ItemCtx>,
-        schema: Option<serde_json::Value>,
-    ) -> ClientHead {
+    fn head(&self, page: &PageCtx, item: Option<&ItemCtx>) -> ClientHead {
         let site = self.site;
         let mut head = ClientHead {
             title: page.document_title.clone(),
-            schema,
-            bootstrap: self.url(page, "assets/app/bootstrap.js"),
             ..ClientHead::default()
         };
         let mut named = |name: &str, value: String| {

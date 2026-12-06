@@ -82,9 +82,9 @@ build_max_bytes = 1000000000
 # Keep recent articles' local media at full resolution; compact older publication images.
 # The archive's full-quality masters and Git history are never changed by a build.
 media_full_quality_days = 30
-# Opt into smaller progressive JPEG publication copies of eligible locally retained photos.
-# Does not download remote images or alter archived masters; original keeps the default format.
-media_image_format = "original" # original or progressive-jpeg
+# Publish eligible locally retained photos as progressive JPEGs with inline ThumbHash previews.
+# Does not download remote images or alter archived masters; original keeps lossless/exact copies.
+media_image_format = "progressive-jpeg" # progressive-jpeg or original
 # Output directory of `aggr build`.
 out = "_site"
 # In a secure context, emit install metadata and register the service worker that keeps

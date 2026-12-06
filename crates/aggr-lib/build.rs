@@ -20,16 +20,9 @@ fn files(root: &Path) -> Vec<PathBuf> {
 fn main() {
     let manifest =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
-    let root = if manifest.join("web").is_dir() {
-        manifest.clone()
-    } else {
-        manifest.join("../..")
-    };
+    let root = manifest.join("../..");
     let web = root.join("web");
     let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("build output directory"));
-    let ui;
-    let workspace = web.join("src").is_dir();
-    let packaged = manifest.join(".generated/publish");
     let resources = [
         ("config.default.toml", "config.default.toml"),
         ("examples/starter.toml", "starter.toml"),
@@ -41,65 +34,38 @@ fn main() {
         ("Cargo.lock", "Cargo.lock"),
     ];
     for (source, name) in resources {
-        let source = if workspace {
-            root.join(source)
-        } else {
-            packaged.join(name)
-        };
+        let source = root.join(source);
         println!("cargo:rerun-if-changed={}", source.display());
-        fs::copy(&source, output.join(name)).unwrap_or_else(|error| {
-            panic!(
-                "embedding {}: {error}; run `mise run package` before packaging",
-                source.display()
-            )
-        });
+        fs::copy(&source, output.join(name))
+            .unwrap_or_else(|error| panic!("embedding {}: {error}", source.display()));
     }
-    if workspace {
-        println!("cargo:rustc-env=AGGR_SOURCE_ROOT={}", root.display());
-        for input in [
-            "web/src",
-            "web/public",
-            "crates/aggr-ui-build/vendor",
-            "crates/aggr-ui-build/src",
-            "crates/aggr-ui-model/src",
-            "mise.toml",
-        ] {
-            println!("cargo:rerun-if-changed={}", root.join(input).display());
-        }
-
-        let generated = web.join(".generated");
-        fs::create_dir_all(&generated).expect("creating generated UI directory");
-        let guard = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(generated.join("build.lock"))
-            .expect("opening UI build lock");
-        guard.lock().expect("locking UI generation");
-
-        aggr_ui_model::export_types(generated.join("types")).expect("exporting page model types");
-        ui = aggr_ui_build::build(&root, &output.join("ui-generations"))
-            .expect("building the native Svelte reader")
-            .directory;
-    } else {
-        ui = output.join("ui");
-        let source = packaged.join("ui");
-        println!("cargo:rerun-if-changed={}", source.display());
-        assert!(
-            source.join("assets.json").is_file(),
-            "packaged reader assets missing; run `mise run package` before publishing"
-        );
-        if ui.exists() {
-            fs::remove_dir_all(&ui).expect("clearing previous packaged reader assets");
-        }
-        for path in files(&source) {
-            let destination = ui.join(path.strip_prefix(&source).expect("packaged UI path"));
-            fs::create_dir_all(destination.parent().expect("asset parent"))
-                .expect("creating packaged UI directory");
-            fs::copy(path, destination).expect("copying packaged reader assets");
-        }
+    println!("cargo:rustc-env=AGGR_SOURCE_ROOT={}", root.display());
+    for input in [
+        "web/src",
+        "web/public",
+        "crates/aggr-ui-build/vendor",
+        "crates/aggr-ui-build/src",
+        "crates/aggr-ui-model/src",
+        "mise.toml",
+    ] {
+        println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
+
+    let generated = web.join(".generated");
+    fs::create_dir_all(&generated).expect("creating generated UI directory");
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(generated.join("build.lock"))
+        .expect("opening UI build lock");
+    guard.lock().expect("locking UI generation");
+
+    aggr_ui_model::export_types(generated.join("types")).expect("exporting page model types");
+    let ui = aggr_ui_build::build(&root, &output.join("ui-generations"))
+        .expect("building the native Svelte reader")
+        .directory;
 
     let asset_manifest: serde_json::Value = serde_json::from_slice(
         &fs::read(ui.join("assets.json")).expect("reading embedded UI manifest"),

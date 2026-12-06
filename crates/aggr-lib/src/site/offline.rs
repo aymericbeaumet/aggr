@@ -88,25 +88,63 @@ pub(super) fn search_manifest(
     out: &Path,
     catalogue: &SearchCatalogue,
 ) -> Result<serde_json::Value> {
+    search_manifest_with_files(out, catalogue, None)
+}
+
+/// Reuse the hashed index file inventory produced by `pagefind::publish` so the manifest does not
+/// re-read and re-hash every Pagefind chunk from disk.
+pub(super) fn search_manifest_with_files(
+    out: &Path,
+    catalogue: &SearchCatalogue,
+    published_files: Option<&[super::pagefind::IndexFile]>,
+) -> Result<serde_json::Value> {
     let directory = out.join(&catalogue.base);
-    crate::cache::write(
-        &directory.join("search-catalog.json"),
-        &serde_json::to_vec(catalogue)?,
-    )?;
-    let mut files = Vec::new();
-    let mut total = 0_u64;
-    for entry in walkdir::WalkDir::new(&directory).sort_by_file_name() {
-        let entry = entry.context("enumerating offline search resources")?;
-        if !entry.file_type().is_file() || entry.file_name() == "search-manifest.json" {
-            continue;
+    let catalogue_bytes = serde_json::to_vec(catalogue)?;
+    crate::cache::write(&directory.join("search-catalog.json"), &catalogue_bytes)?;
+    let mut entries: Vec<(String, u64, String)> = if let Some(published) = published_files {
+        let mut entries = Vec::with_capacity(published.len() + 1);
+        for file in published {
+            entries.push((
+                format!("{}{}", catalogue.base, file.url),
+                file.size,
+                file.digest.clone(),
+            ));
         }
-        let bytes = std::fs::read(entry.path()).context("reading offline search resource")?;
-        let size = bytes.len() as u64;
+        entries.push((
+            format!("{}search-catalog.json", catalogue.base),
+            catalogue_bytes.len() as u64,
+            hex::encode(Sha256::digest(&catalogue_bytes)),
+        ));
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+    } else {
+        let mut entries = Vec::new();
+        for entry in walkdir::WalkDir::new(&directory).sort_by_file_name() {
+            let entry = entry.context("enumerating offline search resources")?;
+            if !entry.file_type().is_file() || entry.file_name() == "search-manifest.json" {
+                continue;
+            }
+            let bytes = std::fs::read(entry.path()).context("reading offline search resource")?;
+            entries.push((
+                entry
+                    .path()
+                    .strip_prefix(out)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                bytes.len() as u64,
+                hex::encode(Sha256::digest(&bytes)),
+            ));
+        }
+        entries
+    };
+    let mut files = Vec::with_capacity(entries.len());
+    let mut total = 0_u64;
+    for (url, size, digest) in entries.drain(..) {
         total += size;
         files.push(serde_json::json!({
-            "url": entry.path().strip_prefix(out)?.to_string_lossy().replace('\\', "/"),
+            "url": url,
             "size": size,
-            "digest": hex::encode(Sha256::digest(&bytes)),
+            "digest": digest,
         }));
     }
     let manifest = serde_json::json!({"version": catalogue.version, "base": catalogue.base, "files": files, "totalBytes": total});

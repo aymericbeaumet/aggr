@@ -1,6 +1,11 @@
+import type { ClientPage } from '@aggr-model/ClientPage';
+
 /** A page as it came off the network. */
 export type Fetched = { url: string; html: string };
 export type Priority = 'high' | 'low';
+
+/** Parsed page state kept across revisits so Back/Forward and tab switches skip DOMParser. */
+export type ExtractedPage = { model: ClientPage; bodyHtml: string };
 
 export type PageRecord = {
   time: number;
@@ -9,8 +14,10 @@ export type PageRecord = {
   fetched: Fetched | null;
   /** Whether the page has arrived. */
   ready: boolean;
-  /** The page parsed ahead of time, taken by the swap that uses it. */
+  /** The page parsed ahead of time, taken by the first swap that uses it. */
   parsed: Document | null;
+  /** The typed model and opaque body preserved for subsequent visits to the same page. */
+  extracted: ExtractedPage | null;
 };
 
 export type CacheOptions = {
@@ -65,6 +72,24 @@ export class PageCache {
     this.pages.clear();
   }
 
+  /**
+   * Seed an already-mounted page (such as the initial SSR landing document) into memory so
+   * returning to it with Back or a tab tap swaps synchronously without a network request.
+   */
+  seed(key: string, url: string, extracted: ExtractedPage): PageRecord {
+    const fetched: Fetched = { url, html: '' };
+    const record: PageRecord = {
+      time: this.now(),
+      page: Promise.resolve(fetched),
+      fetched,
+      ready: true,
+      parsed: null,
+      extracted,
+    };
+    this.remember(key, record);
+    return record;
+  }
+
   /** The page at `key`: from memory while it is fresh or on its way, else from the network. */
   load(key: string, priority: Priority = 'high'): PageRecord {
     const cached = this.pages.get(key);
@@ -79,6 +104,7 @@ export class PageCache {
         record.time = cached.time;
         record.ready = true;
         record.fetched = fallback;
+        record.extracted = cached.extracted;
         return fallback;
       });
     }
@@ -96,6 +122,7 @@ export class PageCache {
       fetched: null,
       ready: false,
       parsed: null,
+      extracted: null,
     };
     record.page.catch(() => {});
     record.page = this.request(key, priority).then((page) => {

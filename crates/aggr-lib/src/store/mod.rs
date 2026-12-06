@@ -267,8 +267,12 @@ impl Store {
                     .to_string_lossy()
                     .replace('\\', "/");
                 if paths.binary_search(&key).is_ok() {
-                    let checked = self.checked_path(relative)?;
-                    add(relative, fs::metadata(checked)?.len());
+                    let _ = self.checked_path(relative)?;
+                    let size = entry
+                        .metadata()
+                        .with_context(|| format!("inspecting {}", relative.display()))?
+                        .len();
+                    add(relative, size);
                 }
             }
         }

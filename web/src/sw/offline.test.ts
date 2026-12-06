@@ -349,4 +349,44 @@ describe('offline articles', () => {
     const stored: unknown = await (await settings.match(`${scope}__offline_articles_v2`))?.json();
     expect(Array.isArray(stored) && stored.length).toBe(2);
   });
+
+  it('commits newly downloaded articles even when a legacy backfill item cannot be copied', async () => {
+    const env = harness();
+    const { ctx, state, storage } = env;
+    const legacyBroken = {
+      url: 'items/legacy-broken/',
+      title: 'Legacy Broken',
+      resources: [{ url: 'items/legacy-broken/', revision: 'broken' }],
+    };
+    await seedLegacy(env, [legacyBroken]);
+    // Keep completeItems happy, then reject when copying into v2.
+    state.quota = (name, url) => name === ctx.names.offlinePages && new URL(url).pathname.endsWith('legacy-broken/');
+    state.network = async (url) => {
+      if (url.endsWith('items/older/')) return new Response('down', { status: 503 });
+      return new Response(url);
+    };
+    const result = await saveOfflineArticles(ctx, 2);
+    expect(result.failed).toBe(1);
+    expect(result.saved.map((item) => item.title)).toEqual(['Newest']);
+  });
+
+  it('reuses immutable content-addressed images already cached in the runtime asset cache', async () => {
+    const { ctx, requests, storage } = harness();
+    const sha1 = 'a'.repeat(40);
+    const assetPath = `assets/images/${sha1}.jpg`;
+    const assetUrl = `${scope}${assetPath}`;
+    await (await storage.open(ctx.names.assets)).put(assetUrl, new Response('cached-jpeg'));
+    ctx.state.offlineCatalog = [{
+      url: 'items/cached-img/',
+      title: 'Cached Image Article',
+      resources: [
+        { url: 'items/cached-img/', revision: 'rev-1' },
+        { url: assetPath, revision: sha1 },
+      ],
+    }];
+    const result = await saveOfflineArticles(ctx, 1);
+    expect(result.saved.map((item) => item.title)).toEqual(['Cached Image Article']);
+    expect(requests.some((url) => url === assetUrl)).toBe(false);
+    expect(await (await storedResource(ctx, { url: assetPath, revision: sha1 }))?.text()).toBe('cached-jpeg');
+  });
 });

@@ -314,28 +314,30 @@ media_download_strategy = { mode = "compressed", quality = 60, max_axis = 1280 }
 
 ### Progressive JPEG publication
 
-Remote media remains the default. To retain originals and publish eligible images as progressive
-JPEGs, opt into both local preservation and the publication format:
+Remote media remains the default. When local preservation is enabled, eligible images and opaque
+previews publish as progressive JPEGs by default. Set `media_image_format = "original"` to keep
+lossless WebP renditions and exact published masters instead:
 
 ```toml
 [defaults]
 media_download_strategy = "original"
 
 [site]
-media_image_format = "progressive-jpeg"
+media_image_format = "progressive-jpeg" # default; set "original" for lossless copies
 ```
 
-`media_image_format` defaults to `"original"`, which keeps the existing publication encoding
-policy. The JPEG option changes published copies, never archived masters. It does not download
-remote images during rendering. Use `sync --backfill-media` to fill missing media in an existing
-archive after enabling preservation.
+`media_image_format` defaults to `"progressive-jpeg"`. It changes published copies, never archived
+masters, and does not download remote images during rendering. Use `sync --backfill-media` to fill
+missing media in an existing archive after enabling preservation.
 
 Eligible opaque, 8-bit still images use progressive JPEG at quality 85, with responsive sizes.
 For full-resolution publication, masters above 32 megapixels keep their original bytes with
 bounded responsive JPEG copies.
-Older images eligible for publication compression retain its quality 72 and 1,600-pixel bound.
+Older images eligible for publication compression and `media_download_strategy = "compressed"`
+masters use progressive JPEG at quality 72 and a 1,600-pixel bound.
 A replacement is used only when smaller; transparency, animations, embedded color profiles,
-high-bit-depth images and AVIF keep their existing bytes. Previews use the same opt-in format.
+high-bit-depth images and AVIF keep their existing bytes. Opaque previews encode directly as
+progressive JPEG while transparent previews stay lossless WebP.
 Derived copies live in a bounded disposable cache. Their published URLs include a content hash,
 so unchanged bytes keep their URL and changed bytes get a new one. Publisher-hosted images remain
 under the publisher's caching policy.

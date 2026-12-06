@@ -7,6 +7,11 @@
 
   const update = $derived(versions.releasePending);
   const online = $derived(connection.online);
+  let dismissedOffline = $state(false);
+
+  $effect(() => {
+    if (online) dismissedOffline = false;
+  });
 
   // The stylesheet and the browser suite read the update state off `<html>`.
   $effect(() => {
@@ -24,8 +29,9 @@
   </svg>
   <span class="sr-only">{pull.label}</span>
 </div>
-<div id="connection-status" class="connection-status" role="status" aria-live="polite" hidden={online && !update}>
+<div id="connection-status" class="connection-status" role="status" aria-live="polite" hidden={(online || dismissedOffline) && !update}>
   <span id="connection-status-message" hidden={update}>{online ? '' : 'Offline — downloaded articles remain available'}</span>
   <button id="connection-retry" type="button" hidden={online || update} onclick={retryConnection}>Retry</button>
+  <button id="connection-dismiss" type="button" aria-label="Dismiss offline notice" hidden={online || update} onclick={() => (dismissedOffline = true)}>×</button>
   <button id="pwa-refresh" type="button" title="Refresh and keep your place" hidden={!update} onclick={refreshToUpdate}>↻ Refresh to update</button>
 </div>

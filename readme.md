@@ -1,6 +1,6 @@
 # aggr [![ci](https://github.com/aymericbeaumet/aggr/actions/workflows/ci.yml/badge.svg)](https://github.com/aymericbeaumet/aggr/actions/workflows/ci.yml)
 
-[**Read the live demo**](https://aggr.aymericbeaumet.com) · [Try locally](#try-locally) · [Create your reader](#create-your-reader)
+[**Open the live reader**](https://aggr.aymericbeaumet.com/) · [Try locally](#try-locally) · [Create your reader](#create-your-reader)
 
 **A feed reader with a Markdown archive in Git.**
 
@@ -15,6 +15,10 @@ server. A scheduled job updates the archive and any static host can serve it.
   <img alt="The same reader on a phone: the same articles, with feed, browse and preferences tabs along the bottom" src="docs/images/reader-mobile.png" width="20%">
 </p>
 
+Try [searching for Ghostty](https://aggr.aymericbeaumet.com/?q=ghostty) or
+[browsing the sources](https://aggr.aymericbeaumet.com/browse/). You can also
+[download the subscriptions as OPML](https://aggr.aymericbeaumet.com/sources.opml) and import them into your own reader.
+
 See how one article travels from publisher to archive. Mitchell Hashimoto’s *Ghostty Is Now Non-Profit*
 is available as [the original post](https://mitchellh.com/writing/ghostty-non-profit),
 [a page in the live reader](https://aggr.aymericbeaumet.com/items/mitchellh-com/2025-12-03-ghostty-is-now-non-profit/),
@@ -25,8 +29,8 @@ and [the Markdown file in Git](https://github.com/aymericbeaumet/aggr-instance/b
 With [mise](https://mise.jdx.dev/) and Git installed, try the reader without creating a repository.
 
 ```sh
-mise install github:aymericbeaumet/aggr@3.0.1
-mise exec github:aymericbeaumet/aggr@3.0.1 -- aggr dev --demo
+mise install github:aymericbeaumet/aggr@3.1.0
+mise exec github:aymericbeaumet/aggr@3.1.0 -- aggr dev --demo
 ```
 
 Open **http://127.0.0.1:7319**. The demo follows the two sources in the
@@ -36,7 +40,7 @@ To keep your own archive, create a project.
 
 ```sh
 mkdir reads && cd reads && git init
-mise use --path . github:aymericbeaumet/aggr@3.0.1
+mise use --path . github:aymericbeaumet/aggr@3.1.0
 mise exec -- aggr init
 # Edit aggr.toml to choose your sources.
 mise exec -- aggr build
@@ -67,8 +71,8 @@ For the contributor preview with fast template reload and automatic Rust restart
 mise setup in [contributing](CONTRIBUTING.md), then run `mise run dev` from this repository and
 see [client development](docs/client.md).
 
-Rust applications can use [`aggr-lib`](crates/aggr-lib/README.md), the library behind the CLI,
-from a checkout or a published package. See [library setup](docs/library.md).
+Rust applications can embed [`aggr-lib`](crates/aggr-lib/README.md) from a checkout.
+See [library setup](docs/library.md).
 
 ## How is it different?
 

@@ -34,7 +34,7 @@ pub struct SearchFacet {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct IndexFile {
+pub(super) struct IndexFile {
     pub url: String,
     pub size: u64,
     pub digest: String,
@@ -154,6 +154,13 @@ fn build(out: &Path, documents: &[SearchDocument], language: &str) -> Result<Sea
     build_cached(out, documents, language, None)
 }
 
+/// Search index output along with the hashed file inventory used to build its offline manifest
+/// without re-reading every index chunk from disk.
+pub(super) struct PublishedSearch {
+    pub catalogue: SearchCatalogue,
+    pub files: Vec<IndexFile>,
+}
+
 /// Restore an identical index when unrelated UI code changes. Search content and display
 /// metadata are the complete input.
 pub fn build_cached(
@@ -162,6 +169,15 @@ pub fn build_cached(
     language: &str,
     cache_root: Option<&Path>,
 ) -> Result<SearchCatalogue> {
+    Ok(build_cached_with_files(out, documents, language, cache_root)?.catalogue)
+}
+
+pub(super) fn build_cached_with_files(
+    out: &Path,
+    documents: &[SearchDocument],
+    language: &str,
+    cache_root: Option<&Path>,
+) -> Result<PublishedSearch> {
     let fingerprint = fingerprint(documents, language)?;
     if let Some(cache_root) = cache_root
         && restore(cache_root, &fingerprint, out)?
@@ -174,6 +190,61 @@ pub fn build_cached(
         store(cache_root, &fingerprint, out)?;
     }
     publish(out, documents)
+}
+
+/// Facet vocabulary needs only item metadata, not full search documents or a compiled index.
+pub(super) fn catalogue_from_items(version: String, items: &[ItemCtx]) -> SearchCatalogue {
+    let mut facets: BTreeMap<String, BTreeMap<String, SearchFacet>> = BTreeMap::new();
+    let mut record = |kind: &str, value: String, label: String| {
+        let entry = facets
+            .entry(kind.to_string())
+            .or_default()
+            .entry(value.clone())
+            .or_insert_with(|| SearchFacet {
+                value,
+                label,
+                count: 0,
+            });
+        entry.count += 1;
+    };
+    for item in items {
+        for source in &item.source_memberships {
+            record("source", source.slug.clone(), source.name.clone());
+        }
+        let item_type = item.item_type.as_str().to_string();
+        record("type", item_type.clone(), item_type);
+        let day = item.date.format("%Y-%m-%d").to_string();
+        record("published-day", day.clone(), day);
+        if let Some(category) = &item.category {
+            record(
+                "category",
+                super::context::category_slug(category),
+                category.clone(),
+            );
+        }
+        if !item.labels.is_empty() {
+            let mut seen_tags = BTreeMap::new();
+            for label in &item.labels {
+                let slug = super::context::category_slug(label);
+                if !slug.is_empty() {
+                    seen_tags.insert(slug, label.clone());
+                }
+            }
+            for (slug, label) in seen_tags {
+                record("tag", slug, label);
+            }
+        }
+    }
+    let facets: BTreeMap<_, Vec<_>> = facets
+        .into_iter()
+        .map(|(kind, values)| (kind, values.into_values().collect()))
+        .collect();
+    SearchCatalogue {
+        base: format!("pagefind/{version}/"),
+        version,
+        docs: items.len(),
+        facets,
+    }
 }
 
 /// Facet vocabulary needs only document metadata, not a compiled full-text index.
@@ -212,7 +283,7 @@ pub(super) fn catalogue(version: String, documents: &[SearchDocument]) -> Search
     }
 }
 
-fn publish(out: &Path, documents: &[SearchDocument]) -> Result<SearchCatalogue> {
+fn publish(out: &Path, documents: &[SearchDocument]) -> Result<PublishedSearch> {
     let facets = catalogue(String::new(), documents).facets;
     let root = out.join("pagefind");
     let mut files = Vec::new();
@@ -260,7 +331,7 @@ fn publish(out: &Path, documents: &[SearchDocument]) -> Result<SearchCatalogue> 
         &out.join("search-catalog.json"),
         &serde_json::to_vec(&catalogue)?,
     )?;
-    Ok(catalogue)
+    Ok(PublishedSearch { catalogue, files })
 }
 
 fn build_uncached(out: &Path, documents: &[SearchDocument], language: &str) -> Result<()> {
@@ -278,18 +349,19 @@ fn build_uncached(out: &Path, documents: &[SearchDocument], language: &str) -> R
             .context("starting Pagefind runtime")?;
         runtime.block_on(async move {
             let mut index = PagefindIndex::new(None).context("configuring Pagefind")?;
-            for document in &documents {
+            for document in documents {
+                let url = document.url;
                 index
                     .add_custom_record(
-                        document.url.clone(),
-                        document.content.clone(),
+                        url.clone(),
+                        document.content,
                         language.clone(),
-                        Some(document.meta.clone()),
-                        Some(document.filters.clone()),
-                        Some(document.sort.clone()),
+                        Some(document.meta),
+                        Some(document.filters),
+                        Some(document.sort),
                     )
                     .await
-                    .with_context(|| format!("indexing {}", document.url))?;
+                    .with_context(|| format!("indexing {url}"))?;
             }
             index
                 .write_files(Some(site.join("pagefind").to_string_lossy().into_owned()))
@@ -839,7 +911,7 @@ mod tests {
             document(&item(), "Secret article body"),
             document(&second, "Other article body"),
         ];
-        let catalogue = publish(dir.path(), &documents).unwrap();
+        let catalogue = publish(dir.path(), &documents).unwrap().catalogue;
         assert_eq!(catalogue.docs, 2);
         assert_eq!(catalogue.facets["source"][0].value, "blog");
         assert_eq!(catalogue.facets["source"][0].label, "Blog");
@@ -878,10 +950,10 @@ mod tests {
         );
 
         stage("loader");
-        let identical = publish(dir.path(), &documents).unwrap();
+        let identical = publish(dir.path(), &documents).unwrap().catalogue;
         assert_eq!(catalogue.version, identical.version);
         stage("new loader");
-        let changed = publish(dir.path(), &documents).unwrap();
+        let changed = publish(dir.path(), &documents).unwrap().catalogue;
         assert_ne!(catalogue.version, changed.version);
         assert_eq!(
             std::fs::read_to_string(dir.path().join(&changed.base).join("pagefind.js")).unwrap(),

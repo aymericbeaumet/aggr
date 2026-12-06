@@ -8,7 +8,8 @@
   const title = $derived(article.header.title);
   const seconds = $derived(article.header.metadata.consumption?.seconds || undefined);
   const show = $derived(article.header.metadata.feed_sources[0]?.name ?? article.header.metadata.source_title);
-  const placeholder = $derived(preview ? `--image-placeholder: ${preview.color ?? 'transparent'}; --image-preview: url('${preview.placeholder.data_url}')` : undefined);
+  const thumb = $derived(lead ?? preview);
+  const placeholder = $derived(thumb ? `--image-placeholder: ${thumb.color ?? 'transparent'}; --image-preview: url('${thumb.placeholder.data_url}')` : undefined);
 </script>
 {#snippet poster()}
   {#if lead}<img src={urlFor(base, lead.url)} srcset={sourceSet(base, lead.srcset)} sizes="(max-width: 48rem) 100vw, 48rem" width={lead.width} height={lead.height} alt={lead.alt ?? ''} decoding="async" fetchpriority="high" />

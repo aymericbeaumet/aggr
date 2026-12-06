@@ -35,7 +35,7 @@ use self::plan::{
 };
 use self::repair::{
     reconcile_duration, reconcile_podcast, repair_archived_images, repair_feed_captures,
-    repair_recordings, reprocess_stored_bodies,
+    repair_recordings, reprocess_stored_bodies_in_place,
 };
 use self::transaction::SourceTransaction;
 use super::Project;
@@ -190,18 +190,26 @@ pub(super) async fn run_with_cache_progress(
         "preparing archived article bodies and index",
         ownership.clone(),
         move || {
+            let mut items = index_store.items()?;
             let removed = if reprocess_args.dry_run {
                 0
             } else {
-                apply_retention(&index_store, &defaults, &retention_sources, now)?
+                apply_retention_to_items(
+                    &index_store,
+                    &mut items,
+                    &defaults,
+                    &retention_sources,
+                    now,
+                )?
             };
-            let reprocessed = reprocess_stored_bodies(
+            let reprocessed = reprocess_stored_bodies_in_place(
                 &index_store,
+                &mut items,
                 &reprocess_args,
                 &store_root,
                 &reprocess_cache,
             )?;
-            let (links, paths) = index_archive(index_store.items()?);
+            let (links, paths) = index_archive(items);
             Ok::<_, anyhow::Error>((links, paths, reprocessed, removed))
         },
     )
@@ -328,8 +336,11 @@ pub(super) async fn run_with_cache_progress(
         store.write_status(&status)?;
     }
 
+    let needs_post_retention = reprocessed > 0 || reports.iter().any(|report| report.added > 0);
     let removed = if args.dry_run {
         0
+    } else if !needs_post_retention {
+        initially_removed
     } else {
         initially_removed
             + apply_retention(
@@ -406,8 +417,18 @@ fn apply_retention(
     sources: &[Source],
     now: DateTime<Utc>,
 ) -> Result<usize> {
-    let items = store.items()?;
-    let drop = store.retention_plan(&items, sources, now)?;
+    let mut items = store.items()?;
+    apply_retention_to_items(store, &mut items, defaults, sources, now)
+}
+
+fn apply_retention_to_items(
+    store: &Store,
+    items: &mut Vec<crate::model::Item>,
+    defaults: &crate::config::Defaults,
+    sources: &[Source],
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let drop = store.retention_plan(items, sources, now)?;
     let configured: BTreeSet<&str> = sources.iter().map(|source| source.slug.as_str()).collect();
     let dropped: BTreeSet<&str> = drop.iter().map(String::as_str).collect();
     // Leaving the config is not a limit change. Recording it would suppress the feed if it is
@@ -419,9 +440,12 @@ fn apply_retention(
         })
         .map(|item| item.path.clone())
         .collect();
-    store.record_evictions(&items, &policy_drop, sources, defaults)?;
+    store.record_evictions(items, &policy_drop, sources, defaults)?;
     store.remove_items(&drop)?;
     store.remove_unconfigured_sources(&configured)?;
+    if !dropped.is_empty() {
+        items.retain(|item| !dropped.contains(item.path.as_str()));
+    }
     Ok(drop.len())
 }
 
@@ -708,13 +732,13 @@ async fn fetch_one_inner(
             candidates.retain(|(raw, _, known, _)| {
                 *known || !links.duplicate(&normalize_link(&raw.link))
             });
-            let candidates = candidates
+            let mut candidates = candidates
                 .into_iter()
                 .map(|(raw, keys, known, existing_path)| {
                     let date = raw.created_at().unwrap_or(options.now).min(options.now);
                     let dir = item_dir(slug, date);
                     let stem = file_stem(date, &raw.title);
-                    let stem = if existing_path.is_none() && !options.refresh {
+                    let stem = if existing_path.is_none() {
                         let identity = keys.first().map(String::as_str).unwrap_or(&raw.link);
                         unique_stem(&stem, identity, |stem| {
                             store.stem_exists(&dir, stem)
@@ -727,6 +751,9 @@ async fn fetch_one_inner(
                     (raw, keys, known, existing_path, stem)
                 })
                 .collect::<Vec<_>>();
+            // Paths are allocated oldest first above, but fetch the newest pages first. A
+            // publisher may rate-limit the run, and new articles should get the first requests.
+            candidates.reverse();
             let document_context = &context;
             let mut enriched = stream::iter(candidates)
                 .map(|(raw, keys, known, existing_path, stem)| async move {
@@ -1288,6 +1315,32 @@ async fn heavy_content(
                 url
             ),
         }
+        match crate::threads::expand_bsky(&url, source, client, &cache).await {
+            Ok(Some(expanded)) => {
+                preview_candidates.clear();
+                page_candidates = preview::html_candidate_groups(&expanded.html, &url);
+                return Ok(Some(expanded));
+            }
+            Ok(None) => {}
+            Err(error) => log::debug!(
+                "{}: Bluesky thread expansion failed for {}: {error:#}",
+                source.slug,
+                url
+            ),
+        }
+        match crate::threads::expand_reddit(&url, source, client, &cache).await {
+            Ok(Some(expanded)) => {
+                preview_candidates.clear();
+                page_candidates = preview::html_candidate_groups(&expanded.html, &url);
+                return Ok(Some(expanded));
+            }
+            Ok(None) => {}
+            Err(error) => log::debug!(
+                "{}: Reddit post expansion failed for {}: {error:#}",
+                source.slug,
+                url
+            ),
+        }
         let headers = http::source_headers(source, &url);
         let cached = cache.load(&url, headers)?;
         let request = client.get(http::Request {
@@ -1386,9 +1439,12 @@ async fn heavy_content(
         let extracted = match cache.extracted(&extraction_key, &response.final_url)? {
             Some(extracted) => extracted,
             None => {
+                let video_feed_description = raw
+                    .content_html
+                    .as_deref()
+                    .filter(|html| !content::is_aggregator_bookkeeping_html(html, &raw.link));
                 let extracted = if video {
-                    sources::youtube::extract(&page, &url, raw.content_html.as_deref(), client)
-                        .await
+                    sources::youtube::extract(&page, &url, video_feed_description, client).await
                 } else {
                     match content::extract_article_async(page, response.final_url.clone()).await {
                         Ok(extracted) => extracted,
@@ -1400,7 +1456,7 @@ async fn heavy_content(
                         Err(error) => return Err(error),
                     }
                 };
-                if !video || extracted.html != raw.content_html.as_deref().unwrap_or_default() {
+                if !video || extracted.html != video_feed_description.unwrap_or_default() {
                     cache.store_extracted(&extraction_key, &response.final_url, &extracted)?;
                 }
                 extracted

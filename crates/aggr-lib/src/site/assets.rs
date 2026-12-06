@@ -135,7 +135,7 @@ impl MediaPolicy {
             previews: defaults.media.previews(),
             images: defaults.media.images(),
             documents: defaults.media.documents(),
-            image_format: crate::config::MediaImageFormat::Original,
+            image_format: crate::config::MediaImageFormat::ProgressiveJpeg,
         }
     }
 
@@ -191,6 +191,9 @@ struct PreparedPreview {
 
 impl PreparedPreview {
     fn progressive(self, cache: Option<&Path>) -> Result<Self> {
+        if crate::media::compact::is_progressive_jpeg(&self.bytes) {
+            return Ok(self);
+        }
         let extension = match image::guess_format(&self.bytes)? {
             image::ImageFormat::Jpeg => "jpg",
             image::ImageFormat::Png => "png",
@@ -470,6 +473,7 @@ pub(super) struct MediaMemo {
 /// Thumbnails keep their encoded bytes, so only the first distinct images seen are memoised;
 /// later repeats derive again rather than grow memory with the archive.
 const MEMOISED_THUMBNAILS: usize = 64;
+const MEMOISED_PLACEHOLDERS: usize = 256;
 
 impl MediaMemo {
     pub(super) fn new(receipts: Option<crate::media::StoredAssetCache>) -> Self {
@@ -515,7 +519,10 @@ impl MediaMemo {
                 derived
             }
         };
-        lock(&self.placeholders).insert(revision.to_string(), placeholder.clone());
+        let mut memo = lock(&self.placeholders);
+        if memo.len() < MEMOISED_PLACEHOLDERS {
+            memo.insert(revision.to_string(), placeholder.clone());
+        }
         Ok(placeholder)
     }
 }
@@ -680,9 +687,10 @@ mod tests {
             })
             .unwrap();
         let item = store.read_item(&format!("{dir}/{stem}")).unwrap();
-        let ordinary =
-            crate::config::Config::parse("[defaults]\nmedia_download_strategy = 'original'\n")
-                .unwrap();
+        let ordinary = crate::config::Config::parse(
+            "[defaults]\nmedia_download_strategy = 'original'\n[site]\nmedia_image_format = 'original'\n",
+        )
+        .unwrap();
         let progressive = crate::config::Config::parse("[defaults]\nmedia_download_strategy = 'original'\n[site]\nmedia_image_format = 'progressive-jpeg'\n").unwrap();
         let publish = |config: &crate::config::Config, output: &Path| {
             let policy = MediaPolicy::defaults(&config.defaults)

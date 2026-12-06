@@ -1,5 +1,7 @@
 import { flushSync } from 'svelte';
-import { extract, parseDocument } from '../model/extract';
+import type { ClientPage } from '@aggr-model/ClientPage';
+import { parseDocument } from '../model/extract';
+import { readModel } from '../model/page';
 import { page } from '../state/page.svelte';
 import { selection } from '../state/selection.svelte';
 import { tabIntent } from '../state/tabIntent.svelte';
@@ -7,7 +9,7 @@ import { arrive, settle, trackScrolling } from './arrive';
 import { PageCache, type Fetched, type Priority } from './cache';
 import { address, linkIn, routable } from './routable';
 import { ScrollMemory, newKey } from './scroll';
-import { markCurrentTab, markTabForKind, tabUnder } from './tabs';
+import { markCurrentTab, markTabForKind, tabUnder, type TabBox } from './tabs';
 
 /**
  * Following a link inside the archive swaps the page in place instead of loading a new document:
@@ -94,10 +96,18 @@ function pages(): PageCache {
   return cache;
 }
 
-/** Parse `record` now. A page that is already parsed is left alone. */
-function parseNow(key: string, record: ReturnType<PageCache['peek']>): void {
-  if (!record?.fetched || record.parsed || cache?.peek(key) !== record) return;
-  record.parsed = parseDocument(record.fetched.html);
+/** Parse `record` during idle time so speculative prefetches never jank scrolling or hover. */
+function scheduleParse(key: string, record: ReturnType<PageCache['peek']>): void {
+  if (!record?.fetched || record.parsed || record.extracted || cache?.peek(key) !== record) return;
+  const run = () => {
+    if (!record.fetched || record.parsed || record.extracted || cache?.peek(key) !== record) return;
+    record.parsed = parseDocument(record.fetched.html);
+  };
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(run, { timeout: 200 });
+  } else {
+    setTimeout(run, 50);
+  }
 }
 
 /** Fetch and parse a page when the reader points, focuses or touches its link. */
@@ -116,7 +126,7 @@ function prefetch(href: string): void {
   const store = pages();
   if (!store.has(key) && pendingPrefetch.size >= 2) return;
   const record = store.load(key, 'low');
-  const parse = () => parseNow(key, record);
+  const parse = () => scheduleParse(key, record);
   if (record.fetched) {
     parse();
     return;
@@ -125,11 +135,18 @@ function prefetch(href: string): void {
   record.page.then(parse).catch(() => {}).finally(() => pendingPrefetch.delete(key));
 }
 
-/** Leave the page on screen: keep its place and its cursor, and end what it set up. */
+/** Leave the page on screen: keep its place, its cursor, and seed it into memory if uncached. */
 function leave(): void {
   memory.remember(entry, window.scrollY);
   if (page.kind !== 'item') memory.leaveList(current, window.scrollY);
   selection.save(current);
+  const store = pages();
+  if (current && page.model && !store.has(current)) {
+    const bodyHtml = page.kind === 'item'
+      ? (document.querySelector('[data-article-body]')?.innerHTML ?? page.bodyHtml)
+      : '';
+    store.seed(current, current, { model: page.model, bodyHtml });
+  }
 }
 
 let slow: ReturnType<typeof setTimeout> | undefined;
@@ -228,34 +245,57 @@ async function go(href: string, { replace = false, traverse = false, from = null
       return;
     }
     destination.hash = url.hash;
-    const doc = record.parsed ?? parseDocument(fetched.html);
-    // The parsed page is taken apart by the swap; the next visit parses its own copy.
-    record.parsed = null;
-    const extracted = extract(doc);
-    if (!extracted || extracted.model.build.app !== page.model?.build.app) {
+    let model: ClientPage | null;
+    let bodyHtml = '';
+    let bodyNode: HTMLElement | null = null;
+    if (record.extracted) {
+      model = record.extracted.model;
+      bodyHtml = record.extracted.bodyHtml;
+    } else {
+      const doc = record.parsed ?? parseDocument(fetched.html);
+      // Release the parsed Document after extracting its typed model and opaque body prose.
+      record.parsed = null;
+      model = readModel(doc.getElementById('aggr-page')?.textContent);
+      if (model) {
+        bodyNode = doc.querySelector<HTMLElement>('[data-article-body]');
+        record.extracted = { model, bodyHtml: bodyNode?.innerHTML ?? '' };
+      }
+    }
+    if (!model || model.build.app !== page.model?.build.app) {
       fallback(url.href, traverse);
       return;
     }
     phase = 'rendering';
     if (!traverse) {
+      leave();
       const nextEntry = newKey();
       try {
-        if (replace) history.replaceState({ aggr: { key: nextEntry } }, '', destination.href);
-        else history.pushState({ aggr: { key: nextEntry } }, '', destination.href);
+        if (replace) {
+          history.replaceState({ aggr: { key: nextEntry } }, '', destination.href);
+        } else {
+          // Persist the leaving scroll offset on the outgoing history entry so Back still finds it
+          // after an external navigation or fallback full reload.
+          try {
+            history.replaceState(stateWith({ scroll: window.scrollY }), '');
+          } catch {
+            /* best effort */
+          }
+          history.pushState({ aggr: { key: nextEntry } }, '', destination.href);
+        }
       } catch {
         fallback(url.href, traverse);
         return;
       }
-      leave();
       entry = nextEntry;
     }
     current = address(location.href);
-    page.show({ model: extracted.model, bodyHtml: extracted.bodyHtml, href: location.href });
+    document.documentElement.dataset.navSwapped = 'true';
+    page.show({ model, bodyHtml, bodyNode, href: location.href });
     flushSync();
     opening = null;
     const saved = traverse
       ? (memory.recall(entry) ?? (history.state?.aggr?.scroll as number | undefined))
-      : extracted.model.kind !== 'item' && !url.hash
+      : model.kind !== 'item' && !url.hash
         ? memory.place(current)
         : undefined;
     arrive(saved, url.hash);
@@ -291,16 +331,21 @@ function tabLinks(bar: Element): HTMLAnchorElement[] {
   );
 }
 
-function tabBarAt(x: number, y: number): Element | null {
-  if (document.fullscreenElement || document.querySelector('dialog[open]')) return null;
-  const bar = document.querySelector('.mobile-tabs');
+type TabHit = { bar: HTMLElement; box: TabBox; rtl: boolean };
+
+function tabBarAt(x: number, y: number): TabHit | null {
+  if (document.fullscreenElement) return null;
+  const bar = document.querySelector<HTMLElement>('.mobile-tabs');
   if (!bar) return null;
+  // Check computed visibility first so desktop clicks never force layout on a hidden bar.
   const style = getComputedStyle(bar);
   if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.pointerEvents === 'none') return null;
   const box = bar.getBoundingClientRect();
   if (box.width <= 0 || box.height <= 0 || x < box.left || x >= box.right || y < box.top || y >= box.bottom) return null;
+  if (document.querySelector('dialog[open]')) return null;
   const topmost = document.elementFromPoint?.(x, y);
-  return topmost && !bar.contains(topmost) ? null : bar;
+  if (topmost && !bar.contains(topmost)) return null;
+  return { bar, box, rtl: style.direction === 'rtl' };
 }
 
 /** Light `link` now: the column under the finger, before its page has been fetched. */
@@ -337,8 +382,8 @@ function installTabActivation(): void {
   let swallowed = false;
   // During scrolling, a compatibility click can retain the row that was under the fixed bar.
   document.addEventListener('click', (event) => {
-    const bar = tabBarAt(event.clientX, event.clientY);
-    if (bar && event.target instanceof Node && !bar.contains(event.target)) {
+    const hit = tabBarAt(event.clientX, event.clientY);
+    if (hit && event.target instanceof Node && !hit.bar.contains(event.target)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }
@@ -348,18 +393,18 @@ function installTabActivation(): void {
     (event) => {
       swallowed = false;
       const touch = event.touches.length === 1 ? event.touches[0] : null;
-      const tabs = touch ? tabBarAt(touch.clientX, touch.clientY) : null;
-      if (!tabs || !touch) {
+      const hit = touch ? tabBarAt(touch.clientX, touch.clientY) : null;
+      if (!hit || !touch) {
         if (tabGesture) releaseTab();
         return;
       }
-      const rtl = getComputedStyle(tabs).direction === 'rtl';
-      const link = tabUnder(tabLinks(tabs), tabs.getBoundingClientRect(), touch.clientX, touch.clientY, rtl);
+      const links = tabLinks(hit.bar);
+      const link = tabUnder(links, hit.box, touch.clientX, touch.clientY, hit.rtl);
       if (!link) {
         tabGesture = null;
         return;
       }
-      tabGesture = { bar: tabs, rtl };
+      tabGesture = { bar: hit.bar, rtl: hit.rtl, links, box: hit.box };
       holdTab(link);
     },
     { passive: true },
@@ -375,7 +420,7 @@ function installTabActivation(): void {
         releaseTab();
         return;
       }
-      const link = tabUnder(tabLinks(gesture.bar), gesture.bar.getBoundingClientRect(), touch.clientX, touch.clientY, gesture.rtl);
+      const link = tabUnder(gesture.links, gesture.box, touch.clientX, touch.clientY, gesture.rtl);
       if (!link) {
         swallowed = true;
         releaseTab();
@@ -427,7 +472,7 @@ function installTabActivation(): void {
   );
 }
 
-let tabGesture: { bar: Element; rtl: boolean } | null = null;
+let tabGesture: { bar: Element; rtl: boolean; links: HTMLAnchorElement[]; box: TabBox } | null = null;
 
 /** Install document-level navigation once the app owns the page. */
 function install(): void {
@@ -443,12 +488,24 @@ function install(): void {
   // A reload or a return to a document the browser let go of: its own place, as it was left.
   const arrival = performance.getEntriesByType?.('navigation')?.[0] as PerformanceNavigationTiming | undefined;
   if (typeof saved === 'number' && (arrival?.type === 'reload' || arrival?.type === 'back_forward')) {
-    requestAnimationFrame(() => window.scrollTo({ top: saved, behavior: 'instant' }));
+    window.scrollTo({ top: saved, behavior: 'instant' });
   }
 
   /** A mouse press on the site's own navigation is the choice itself; its click is spent. */
   let pressed: HTMLAnchorElement | null = null;
+  let pressedReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+  const releasePressed = () => {
+    clearTimeout(pressedReleaseTimer);
+    if (!pressed) return;
+    const held = pressed;
+    pressedReleaseTimer = setTimeout(() => {
+      if (pressed === held) pressed = null;
+    }, 0);
+  };
+  document.addEventListener('pointerup', releasePressed, { passive: true });
+  document.addEventListener('pointercancel', releasePressed, { passive: true });
   document.addEventListener('click', (event) => {
+    clearTimeout(pressedReleaseTimer);
     const target = event.target;
     if (pressed && target instanceof Element && target.closest('a[href]') === pressed) {
       pressed = null;
@@ -476,11 +533,38 @@ function install(): void {
     void go(hit.url.href, { from: hit.link });
   });
   // Intent: a press is a promise of a click, and a pointer resting on a link is a likely one.
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+  let hoverLink: HTMLAnchorElement | null = null;
+  const clearHover = () => {
+    clearTimeout(hoverTimer);
+    hoverTimer = undefined;
+    hoverLink = null;
+  };
+  let touchPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+  let touchOrigin: { x: number; y: number } | null = null;
+  const clearTouchPrefetch = () => {
+    clearTimeout(touchPrefetchTimer);
+    touchPrefetchTimer = undefined;
+    touchOrigin = null;
+  };
   document.addEventListener(
     'pointerdown',
     (event) => {
+      clearHover();
+      clearTouchPrefetch();
       const hit = linkIn(event, root());
       if (!hit) return;
+      if (event.pointerType === 'touch') {
+        // Defer speculative touch prefetch slightly so scrolling past rows does not fetch them.
+        const href = hit.url.href;
+        touchOrigin = { x: event.clientX, y: event.clientY };
+        touchPrefetchTimer = setTimeout(() => {
+          touchPrefetchTimer = undefined;
+          touchOrigin = null;
+          prefetch(href);
+        }, 65);
+        return;
+      }
       prefetch(hit.url.href);
       const menu = hit.link.closest('[data-site-navigation]') && hit.link.hasAttribute('data-route');
       if (
@@ -505,11 +589,43 @@ function install(): void {
     { capture: true, passive: true },
   );
   document.addEventListener(
+    'pointermove',
+    (event) => {
+      if (!touchOrigin) return;
+      if (Math.hypot(event.clientX - touchOrigin.x, event.clientY - touchOrigin.y) > 8) {
+        clearTouchPrefetch();
+      }
+    },
+    { passive: true },
+  );
+  document.addEventListener('pointerup', clearTouchPrefetch, { passive: true });
+  document.addEventListener('pointercancel', clearTouchPrefetch, { passive: true });
+  document.addEventListener(
     'pointerover',
     (event) => {
       if (event.pointerType !== 'mouse') return;
       const hit = linkIn(event, root());
-      if (hit) prefetch(hit.url.href);
+      if (!hit) {
+        clearHover();
+        return;
+      }
+      if (hit.link === hoverLink) return;
+      clearHover();
+      hoverLink = hit.link;
+      const href = hit.url.href;
+      hoverTimer = setTimeout(() => {
+        hoverTimer = undefined;
+        prefetch(href);
+      }, 60);
+    },
+    { passive: true },
+  );
+  document.addEventListener(
+    'pointerout',
+    (event) => {
+      if (!hoverLink) return;
+      const related = event.relatedTarget;
+      if (!(related instanceof Node) || !hoverLink.contains(related)) clearHover();
     },
     { passive: true },
   );
@@ -530,7 +646,7 @@ function install(): void {
       if (place !== undefined) window.scrollTo({ top: place, behavior: 'instant' });
       return;
     }
-    leave();
+    if (!pending) leave();
     entry = key || newKey();
     if (!key) history.replaceState(stateWith({}), '');
     void go(location.href, { traverse: true });

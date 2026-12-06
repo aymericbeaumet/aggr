@@ -18,9 +18,6 @@ The `config`, `sources`, `store`, and `site` modules expose the underlying build
 blocks; `commands` exposes complete workflows. Network access belongs to ingestion.
 Rendering consumes local archived content and embedded reader assets.
 
-Published crates include the compiled reader and build with Cargo alone.
-Native dependencies for the HTTP challenge fallback are described in
-[interoperability](https://github.com/aymericbeaumet/aggr/blob/main/docs/interoperability.md).
-See the [repository README](https://github.com/aymericbeaumet/aggr) for CLI installation and use,
-and [library development](https://github.com/aymericbeaumet/aggr/blob/main/docs/library.md)
-for packaging and publication.
+Use `aggr-lib` as a path dependency from a repository checkout. See
+[library setup](../../docs/library.md) for the native toolchain and
+[installation](../../docs/hosting.md#installing-the-binary) for the CLI.

@@ -66,6 +66,12 @@ class Selection {
     if (current) this.write(current.href, href);
   }
 
+  /** Clear the list cursor when leaving a list view so stale items never receive shortcuts. */
+  clear(): void {
+    this.rows = [];
+    this.url = null;
+  }
+
   private write(url: string, href: string): void {
     if (this.store) writeCursor(this.store, cursorKey(this.rootPathname, href), url);
   }

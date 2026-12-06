@@ -1,13 +1,13 @@
 # Native development toolchain
 
-The project builds, develops, checks and packages with Rust and pinned native tools. No JavaScript
+The project builds, develops, checks and builds release binaries with Rust and pinned native tools. No JavaScript
 host or frontend package manager is required. Svelte remains the reader framework: the official
 compiler runs inside QuickJS, and native Rolldown assembles the browser and server bundles.
 
 ## Reproduce the development environment
 
-Install [mise](https://mise.jdx.dev/installing-mise.html) first; CI uses **2026.11.12** and the
-configuration enforces a minimum supported version. From a fresh checkout:
+Install [mise](https://mise.jdx.dev/installing-mise.html) **2026.11.14** or later. CI uses that
+exact version. From a fresh checkout:
 
 ```sh
 mise trust
@@ -15,9 +15,9 @@ mise run setup
 mise run check
 ```
 
-Mise is the only development tool installer. Setup installs the exact versions in `mise.toml`
-through `mise.lock`, then fetches the Rust dependencies from `Cargo.lock`. Installations use
-`--locked`, so a missing platform entry fails instead of silently choosing another download.
+Mise installs the development tools directly from `mise.lock` for your platform, then fetches the
+Rust dependencies from `Cargo.lock`. Setup selects tools from the project's `mise.toml` and uses
+`--locked`, so missing platform entries fail. You can run it before compiling any project code.
 The frontend sources and their checksums are committed; setup never runs a JavaScript package
 manager. Use `mise run` tasks or `mise exec -- cargo …` to select the project tools without
 depending on a shell's existing Rust installation.
@@ -55,9 +55,10 @@ to full commit hashes, and Dependabot proposes updates to those pins.
 [documented migration path](https://jactionlint.jdx.dev/actionlint) from actionlint.
 Its ShellCheck is also pinned and required, so local and CI checks agree. Optional Pyflakes
 discovery is disabled: there are no `shell: python` steps or managed Python checker.
-The MSRV check is the deliberate second Rust toolchain: `mise run msrv` selects the exact
-`package.rust-version` from `Cargo.toml` through mise, while its task runner uses the normal
-project toolchain. CI installs both explicitly; the Rust installer verifies release manifests.
+The `msrv` task selects a second Rust version, pinned in `mise.toml` and `mise.lock`. CI checks
+that this pin matches `package.rust-version` in `Cargo.toml` and installs it from the lockfile.
+To run the check locally, install it with `mise install --locked rust@1.98.0`, then run
+`mise run msrv`.
 
 ## Everyday commands
 
@@ -67,7 +68,6 @@ mise run dev
 mise run check
 mise run release
 mise run verify-release
-mise run package
 ```
 
 `cargo run -- dev` starts the same source workflow. Set `AGGR_CONFIG` to preview a specific
@@ -151,9 +151,5 @@ a JavaScript wrapper. Missing checkers are errors, not permission to skip diagno
 
 Reader unit contracts execute in isolated pages in the pinned browser, driven by Rust. Full browser
 contracts additionally exercise real generated archives, navigation and offline behavior. Rendering
-tests use the embedded QuickJS renderer. Release preparation, formula generation and registry
-publication are Rust commands, with publication credentials excluded from build subprocesses.
-
-Publish `aggr-ui-model` and `aggr-ui-build` before `aggr-lib` and `aggr`. The reusable release command
-skips already published versions so retries do not republish completed prerequisites. Compiler
-library changes require an appropriate `aggr-ui-build` version bump before a later publication.
+tests use the embedded QuickJS renderer. See the [release workflow](distribution.md) for binary
+builds and Homebrew formula verification.

@@ -125,4 +125,26 @@ describe('installShortcuts', () => {
       window.scrollBy = original;
     }
   });
+
+  it('leaves Enter to another focused interactive control while keeping o on the selected row', () => {
+    const other = document.createElement('button');
+    other.type = 'button';
+    other.textContent = 'Other control';
+    document.body.append(other);
+    const enter = press(other, 'Enter');
+    expect(enter.defaultPrevented).toBe(false);
+    const selected = document.querySelector<HTMLAnchorElement>('.row[data-path="items/a"] [data-row-open]');
+    if (!selected) throw new Error('missing selected row link');
+    let clicks = 0;
+    selected.addEventListener('click', (event) => {
+      event.preventDefault();
+      clicks += 1;
+    });
+    const open = press(other, 'o');
+    expect(open.defaultPrevented).toBe(true);
+    expect(clicks).toBe(1);
+    const enterOnRow = press(selected, 'Enter');
+    expect(enterOnRow.defaultPrevented).toBe(true);
+    expect(clicks).toBe(2);
+  });
 });

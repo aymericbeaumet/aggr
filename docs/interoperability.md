@@ -73,7 +73,7 @@ ordinary feed or website; nothing here is public configuration.
 | `podcast.rs` | Apple Podcasts show URLs, `open.spotify.com/show/<ID>`, Deezer show URLs, and the hosting providers whose show URL maps to a known feed endpoint | [podcast sources](podcasts.md) |
 | `feed.rs`, `html.rs` | every other `http(s)` URL: as a feed, then advertised and conventional endpoints, then the page's article list | [configuring sources](sources.md) |
 | `aggr.rs` | repository URLs, selected at configuration time (`type = "aggr"` engine) | [source definitions](#source-definitions-and-collections), [the git model](git-model.md#copying-another-instance) |
-| `youtube.rs` | not a dispatcher: it drops Shorts from every source's items, recognizes video URLs for inline players and posters, and reads public durations | [themes](rendering.md#video-and-lead-media) |
+| `youtube.rs` | not a dispatcher: it drops Shorts from every source's items, recognizes video URLs for inline players and posters, reads public durations, and falls back to the watch page's own description when a feed omits one | [themes](rendering.md#video-and-lead-media) |
 
 ### Qwen
 
@@ -93,8 +93,15 @@ skips the source, as it does for feed-strategy and mirrored sources.
 
 Article capture joins public posts by the original author. Mastodon/ActivityPub follows
 same-origin ActivityStreams parents and replies. X/Twitter status URLs use public xcancel HTML;
-stored attribution and post links use `x.com`, and images use their original media URLs. X source
-credentials are never forwarded to xcancel. No login, browser cookies, or publisher scripts are used.
+stored attribution and post links use `x.com`, and images use their original media URLs. Bluesky
+post URLs (`bsky.app/profile/<actor>/post/<rkey>`) use AT Protocol's public AppView endpoint
+(`public.api.bsky.app`) to retrieve the author's self-reply chain, rich-text facets, embedded
+images, link cards, and quote posts (bounded to 64 posts and 15 seconds). Reddit submission URLs
+(`/r/<subreddit>/comments/<id>`) use the Arctic Shift public archive endpoint
+(`arctic-shift.photon-reddit.com`) when direct pages present a script challenge, rendering safe
+Markdown self-text, galleries, and media (bounded to 15 seconds). Source credentials are never
+forwarded to xcancel, the public Bluesky AppView, or the Reddit archive API. No login, browser
+cookies, or publisher scripts are used.
 
 X traversal follows author continuations and cursor pages, deduplicates status IDs, and orders posts
 chronologically while preserving each post's media sequence. It is bounded to 32 requests, 128 posts,
@@ -220,7 +227,7 @@ of the challenged web application; see [OpenReview ingestion](openreview.md). Ca
 can retain their safe prose and automatically load the sandboxed live original inside the reader; see
 [reader behavior](rendering.md#reader-behavior). Neither route executes publisher scripts during fetching.
 
-`wreq = 0.16.4` and `wreq-util = 0.2.1` are exact stable pins. Both published packages use
+`wreq = 0.16.5` and `wreq-util = 0.2.1` are exact stable pins. Both published packages use
 Apache-2.0 and require Rust 1.98, which is aggr's minimum compiler version. Upstream restarted
 their version numbering after the earlier `6.0.0-rc` and `3.0.0-rc` series. The older stable
 utility release `0.1.0` uses GPL-3.0. Review actual package licenses, compiler requirements,

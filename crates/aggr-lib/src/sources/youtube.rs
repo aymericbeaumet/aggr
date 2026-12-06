@@ -50,14 +50,19 @@ pub(crate) fn video_id(url: &Url) -> Option<String> {
 }
 
 /// Only follow caption tracks advertised by the public player page. Missing, restricted, or
-/// rate-limited captions leave the original feed description intact.
+/// rate-limited captions leave the original feed description intact; when the item arrived from a
+/// link aggregator or blog without one, read the requested video's own watch-page description.
 pub async fn extract(
     page: &str,
     video: &Url,
     description: Option<&str>,
     client: &http::Client,
 ) -> ExtractedArticle {
-    let mut html = description.unwrap_or_default().to_string();
+    let mut html = description
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| video_description(page, video))
+        .unwrap_or_default();
     if let Some(track) = caption_track(page) {
         match fetch_transcript(&track, video, client).await {
             Ok(Some(transcript)) => html.push_str(&transcript),
@@ -70,6 +75,166 @@ pub async fn extract(
         image: thumbnail(video),
         labels: Vec::new(),
     }
+}
+
+fn video_description(page: &str, video: &Url) -> Option<String> {
+    let id = video_id(video)?;
+    let raw = duration::player_responses(page)
+        .filter(|player| {
+            player
+                .pointer("/videoDetails/videoId")
+                .and_then(serde_json::Value::as_str)
+                == Some(id.as_str())
+        })
+        .find_map(|player| {
+            [
+                "/videoDetails/shortDescription",
+                "/microformat/playerMicroformatRenderer/description/simpleText",
+            ]
+            .into_iter()
+            .find_map(|path| {
+                player
+                    .pointer(path)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+            })
+        })?;
+    format_description_html(&raw, &id)
+}
+
+fn format_description_html(text: &str, video_id: &str) -> Option<String> {
+    const MAX_DESCRIPTION_BYTES: usize = 64_000;
+    let bounded = if text.len() > MAX_DESCRIPTION_BYTES {
+        let mut end = MAX_DESCRIPTION_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in bounded.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    if paragraphs.is_empty() {
+        return None;
+    }
+    let mut html = String::new();
+    for lines in paragraphs {
+        html.push_str("<p>");
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                html.push_str("<br>");
+            }
+            render_description_line(line, video_id, &mut html);
+        }
+        html.push_str("</p>");
+    }
+    Some(html)
+}
+
+fn render_description_line(line: &str, video_id: &str, out: &mut String) {
+    let mut rest = line;
+    if let Some((token, seconds, tail)) = leading_chapter_timestamp(rest) {
+        let href = format!("https://www.youtube.com/watch?v={video_id}&t={seconds}");
+        out.push_str(&format!(
+            "<a href=\"{}\">{}</a>",
+            escape_html(&href),
+            escape_html(token)
+        ));
+        rest = tail;
+    }
+    linkify_text(rest, out);
+}
+
+fn leading_chapter_timestamp(line: &str) -> Option<(&str, u64, &str)> {
+    let end = line
+        .find(|ch: char| !(ch.is_ascii_digit() || ch == ':'))
+        .unwrap_or(line.len());
+    let token = &line[..end];
+    let tail = &line[end..];
+    if token.is_empty()
+        || !tail.is_empty()
+            && !tail.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '-' | '–' | '—'))
+    {
+        return None;
+    }
+    let parts = token.split(':').collect::<Vec<_>>();
+    let seconds = match parts.as_slice() {
+        [minutes, secs] if secs.len() == 2 => {
+            let minutes: u64 = minutes.parse().ok()?;
+            let secs: u64 = secs.parse().ok()?;
+            (secs < 60).then(|| minutes.checked_mul(60)?.checked_add(secs))??
+        }
+        [hours, minutes, secs] if minutes.len() == 2 && secs.len() == 2 => {
+            let hours: u64 = hours.parse().ok()?;
+            let minutes: u64 = minutes.parse().ok()?;
+            let secs: u64 = secs.parse().ok()?;
+            (minutes < 60 && secs < 60).then(|| {
+                hours
+                    .checked_mul(3_600)?
+                    .checked_add(minutes.checked_mul(60)?)?
+                    .checked_add(secs)
+            })??
+        }
+        _ => return None,
+    };
+    Some((token, seconds, tail))
+}
+
+fn linkify_text(mut text: &str, out: &mut String) {
+    while let Some(start) = match (text.find("http://"), text.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    } {
+        out.push_str(&escape_html(&text[..start]));
+        let tail = &text[start..];
+        let raw_end = tail
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+            .unwrap_or(tail.len());
+        let mut candidate = &tail[..raw_end];
+        while let Some(last) = candidate.chars().last() {
+            let strip = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => candidate.matches(')').count() > candidate.matches('(').count(),
+                ']' => candidate.matches(']').count() > candidate.matches('[').count(),
+                _ => false,
+            };
+            if strip {
+                candidate = &candidate[..candidate.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        if let Ok(url) = Url::parse(candidate)
+            && matches!(url.scheme(), "http" | "https")
+        {
+            let escaped = escape_html(url.as_str());
+            out.push_str(&format!("<a href=\"{escaped}\">{escaped}</a>"));
+            text = &tail[candidate.len()..];
+        } else {
+            let step = candidate.len().max(4);
+            out.push_str(&escape_html(&tail[..step]));
+            text = &tail[step..];
+        }
+    }
+    out.push_str(&escape_html(text));
 }
 
 async fn fetch_transcript(
@@ -369,6 +534,33 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn watch_page_description_fills_missing_feed_description_with_chapters_and_links() {
+        crate::http::install_crypto_provider();
+        let client = http::Client::new(&crate::config::FetchConfig {
+            retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let video = Url::parse("https://youtu.be/OC0j7A2hn3A").unwrap();
+        let page = r#"<html><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"OTHER","shortDescription":"Wrong video"}}; var ytInitialPlayerResponse = {"videoDetails":{"videoId":"OC0j7A2hn3A","shortDescription":"Odin broke its ABI on purpose.\n\nRead https://odin-lang.org/docs/overview/ (with <notes>).\n\n0:00 Intro\n1:02:15 Calling convention"}};</script></html>"#;
+        let extracted = extract(page, &video, None, &client).await;
+        assert!(extracted.html.contains("Odin broke its ABI on purpose."));
+        assert!(!extracted.html.contains("Wrong video"));
+        assert!(extracted.html.contains(
+            "<a href=\"https://odin-lang.org/docs/overview/\">https://odin-lang.org/docs/overview/</a> (with &lt;notes&gt;)."
+        ));
+        assert!(extracted.html.contains(
+            "<a href=\"https://www.youtube.com/watch?v=OC0j7A2hn3A&amp;t=0\">0:00</a> Intro"
+        ));
+        assert!(extracted.html.contains(
+            "<a href=\"https://www.youtube.com/watch?v=OC0j7A2hn3A&amp;t=3735\">1:02:15</a> Calling convention"
+        ));
+        // An explicit feed description is preserved untouched.
+        let preserved = extract(page, &video, Some("<p>Feed summary</p>"), &client).await;
+        assert_eq!(preserved.html, "<p>Feed summary</p>");
     }
 
     #[test]

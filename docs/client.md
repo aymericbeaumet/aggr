@@ -30,11 +30,12 @@ article text again. Browser-local preferences are applied after hydration; the s
 still applies visual settings before paint.
 
 The browser hydrates the same components that produced the page. Navigation extracts the next
-model and sanitized article body, then updates the component tree; Svelte owns head metadata and
-page chrome. Search metadata carries typed rows, rendered with the same `Row.svelte` as feeds.
-There are no parallel Rust templates, HTML search fragments, or template parity fixtures.
-Malformed models and incompatible application versions fall back to ordinary navigation.
-Persistent playback stays outside the changing page content.
+model and adopts the sanitized article body directly without re-serializing HTML, then updates the
+component tree; Svelte owns head metadata and page chrome. Search metadata carries typed rows,
+rendered with the same `Row.svelte` as feeds. There are no parallel Rust templates, HTML search
+fragments, or template parity fixtures. Malformed models and incompatible application versions fall
+back to ordinary navigation. Persistent playback stays outside the changing page content behind a
+lightweight reactive bridge so the media runtime loads only on articles with players.
 
 ## Development
 
@@ -116,7 +117,8 @@ Overlapping updates and clearing downloads share a queue and, where available, a
 Any positive download
 limit also saves the complete archive search manifest, including its versioned catalog, runtime
 and fragments. Only a fully committed index becomes active, and a previous complete index remains
-available during an update. Online/offline transitions select the matching catalog and runtime;
+available during an update before being reclaimed at steady state; worker activation sweeps stale
+runtime search assets and restores offline downloads without blocking page fetches. Online/offline transitions select the matching catalog and runtime;
 search results mark saved articles and omit previews that are unavailable offline.
 
 Network responses stream immediately while cache writes and eviction finish under the fetch

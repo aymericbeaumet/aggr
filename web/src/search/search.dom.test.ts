@@ -133,4 +133,15 @@ describe('search on the feed', () => {
     expect((focused as HTMLAnchorElement).href).toBe(href);
     expect(focused?.textContent).toBe('Two');
   });
+
+  it('completes a search even when focus triggers a concurrent catalog load', async () => {
+    type('rust');
+    await search.load();
+    field().dispatchEvent(new FocusEvent('focus'));
+    await testTools.advanceTimersByTimeAsync(100);
+    flushSync();
+    expect(search.busy).toBe(false);
+    expect(search.results?.rows).toHaveLength(2);
+    expect(document.getElementById('search-status')?.textContent).toBe('2 articles');
+  });
 });

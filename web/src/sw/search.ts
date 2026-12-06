@@ -151,6 +151,7 @@ async function downloadSearch(ctx: WorkerContext, generation: number, signal: Ab
       error: null,
     };
     if (active && active.version === target.version) {
+      await deleteSearchCaches(ctx, new Set([names.offlineSearchPrefix + active.version]));
       state.searchStatus.phase = 'ready';
       state.searchStatus.downloadedFiles = state.searchStatus.totalFiles = active.files.length;
       state.searchStatus.downloadedBytes = state.searchStatus.totalBytes = active.totalBytes;

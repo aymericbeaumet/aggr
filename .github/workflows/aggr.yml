@@ -94,6 +94,59 @@ jobs:
           restore-keys: |
             aggr-media-v1-${{ github.repository_id }}-
 
+      # Fingerprint the derived-state cache before and after the build so scheduled no-op runs do
+      # not upload duplicate cache entries and churn the repository's 10 GB Actions cache quota.
+      - name: Fingerprint restored state cache
+        id: state-cache-before
+        run: |
+          cat > "$RUNNER_TEMP/aggr-state-cache-fingerprint.py" <<'PY'
+          import hashlib
+          import os
+          import pathlib
+
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          digest = hashlib.sha256()
+          namespaces = [
+              ".aggr/cache/build-v1/discussions-v1",
+              ".aggr/cache/build-v1/pagefind-v1",
+              ".aggr/cache/build-v1/validated-images-v2",
+              ".aggr/cache/build-v1/image-failures-v1",
+              ".aggr/cache/build-v1/capture-retries-v1",
+              ".aggr/cache/build-v1/recording-duration-v1",
+              ".aggr/cache/build-v1/feed-parsing",
+              ".aggr/cache/build-v1/budget-v1",
+              ".aggr/cache/build-v1/prepared-markdown-v1",
+          ]
+          files = []
+          for rel in namespaces:
+              directory = root / rel
+              if directory.is_symlink():
+                  raise SystemExit("::error::Restored state cache contains a symlink.")
+              if not directory.is_dir():
+                  continue
+              for path in directory.rglob("*"):
+                  if path.is_symlink():
+                      raise SystemExit("::error::Restored state cache contains a symlink.")
+                  if path.is_file():
+                      files.append(path)
+          files.sort()
+          size = 0
+          for path in files:
+              name = path.relative_to(root).as_posix().encode()
+              stat = path.stat()
+              digest.update(len(name).to_bytes(8, "big"))
+              digest.update(name)
+              digest.update(stat.st_size.to_bytes(8, "big"))
+              digest.update(stat.st_mtime_ns.to_bytes(8, "big", signed=True))
+              size += stat.st_size
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"fingerprint={digest.hexdigest()}\n")
+              output.write(f"files={len(files)}\n")
+              output.write(f"bytes={size}\n")
+          print(f"State cache: {len(files)} files, {size:,} bytes, fingerprint {digest.hexdigest()}")
+          PY
+          python3 "$RUNNER_TEMP/aggr-state-cache-fingerprint.py"
+
       # Every file in this cache is named by the SHA-256 of what it holds, so its name and size
       # already commit to its content: the walk answers "did this change?" without reading a byte.
       # Reading them would hash the whole cache twice on every run.
@@ -190,11 +243,18 @@ jobs:
               )
           PY
 
+      - name: Fingerprint completed state cache
+        id: state-cache-after
+        continue-on-error: true
+        run: python3 "$RUNNER_TEMP/aggr-state-cache-fingerprint.py"
+
       - name: Fingerprint completed media cache
         id: media-cache-after
+        continue-on-error: true
         run: python3 "$RUNNER_TEMP/aggr-media-cache-fingerprint.py"
 
       - name: Report local storage
+        continue-on-error: true
         run: |
           aggr storage inspect --json > "$RUNNER_TEMP/aggr-storage.json"
           python3 - "$RUNNER_TEMP/aggr-storage.json" "$RUNNER_TEMP/aggr-build.json" <<'PY'
@@ -231,8 +291,10 @@ jobs:
               summary.write(report["history"] + "\n")
           PY
 
-      # Small derived state is saved only after a successful build.
+      # Small derived state is saved only after a successful build when its entries changed.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        if: steps.state-cache-after.outcome == 'success' && steps.state-cache-after.outputs.files != '0' && (steps.state-cache-restore.outputs.cache-matched-key == '' || steps.state-cache-before.outputs.fingerprint != steps.state-cache-after.outputs.fingerprint)
         with:
           path: |
             .aggr/cache/build-v1/discussions-v1
@@ -248,14 +310,17 @@ jobs:
 
       # Immutable cache entries must not accumulate identical media on scheduled no-op runs.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.media-cache-after.outputs.files != '0' && (steps.media-cache-restore.outputs.cache-matched-key == '' || steps.media-cache-before.outputs.fingerprint != steps.media-cache-after.outputs.fingerprint)
+        continue-on-error: true
+        if: steps.media-cache-after.outcome == 'success' && steps.media-cache-after.outputs.files != '0' && (steps.media-cache-restore.outputs.cache-matched-key == '' || steps.media-cache-before.outputs.fingerprint != steps.media-cache-after.outputs.fingerprint)
         with:
           path: .aggr/cache/build-v1/deployment-media-v1
           key: aggr-media-v1-${{ github.repository_id }}-${{ github.run_id }}
 
-      - if: inputs.pages
+      - id: pages-artifact
+        if: inputs.pages
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: _site
 
       - if: ${{ !inputs.pages }}
@@ -266,4 +331,47 @@ jobs:
 
       - id: deploy
         if: inputs.pages
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        name: Deploy the uploaded Pages artifact
+        env:
+          ARTIFACT_ID: ${{ steps.pages-artifact.outputs.artifact_id }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The upload receipt is authoritative. Listing artifacts by name immediately
+          # after finalization can return zero matches (actions/deploy-pages#451).
+          deployments="repos/$GITHUB_REPOSITORY/pages/deployments"
+          if [[ ! $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Pages upload did not return a valid artifact ID."
+            exit 1
+          fi
+          payload=$(
+            curl --fail --silent --show-error --max-time 30 \
+              --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+              jq -cne --argjson id "$ARTIFACT_ID" --arg sha "$GITHUB_SHA" '
+                input.value | select(type == "string" and length > 0) |
+                {artifact_id: $id, pages_build_version: $sha, oidc_token: .}'
+          )
+          # Submit exactly once, after both credentials and the upload receipt are available.
+          deployment=$(timeout 30s gh api "$deployments" --method POST --input - <<< "$payload")
+          unset payload
+          id=$(jq -er '.id // (.status_url | split("/") | last)' <<< "$deployment")
+          endpoint="$deployments/$id"
+          trap 'timeout 30s gh api "$endpoint/cancel" --method POST --silent || true; exit 1' INT TERM
+          deadline=$((SECONDS + 600))
+          while (( SECONDS < deadline )); do
+            if status=$(timeout 30s gh api "$endpoint" --jq .status); then
+              case "$status" in
+                succeed)
+                  page_url=$(jq -er '.page_url | strings | select(length > 0)' <<< "$deployment")
+                  echo "page_url=$page_url" >> "$GITHUB_OUTPUT"
+                  exit 0 ;;
+                deployment_failed|deployment_content_failed|deployment_cancelled|deployment_lost)
+                  echo "::error::Pages deployment $id ended with $status."
+                  exit 1 ;;
+              esac
+            fi
+            sleep 5
+          done
+          echo "::error::Could not confirm Pages deployment $id within ten minutes. Check its status at $GITHUB_API_URL/$endpoint."
+          exit 1

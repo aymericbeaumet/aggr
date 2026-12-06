@@ -264,7 +264,7 @@ impl Site {
             project_root,
             &info,
             &mut budget::MediaBudget::new(u64::MAX),
-            Some(cache),
+            PreparationMode::Lazy(cache),
         )?;
         if let Some(root) = &info.pagefind_cache
             && root.exists()
@@ -347,12 +347,7 @@ impl Site {
         // deferred index before Pagefind runs, without exposing mixed chunks during a reload.
         use sha2::{Digest as _, Sha256};
         let index_version = hex::encode(Sha256::digest(ui.build_ctx.content_version.as_bytes()));
-        let vocabulary: Vec<_> = prepared
-            .archive_items
-            .iter()
-            .map(|ctx| pagefind::SearchDocument::new(ctx, ""))
-            .collect();
-        let catalogue = pagefind::catalogue(index_version, &vocabulary);
+        let catalogue = pagefind::catalogue_from_items(index_version, &prepared.archive_items);
         write(
             &info.out.join("search-catalog.json"),
             &serde_json::to_vec(&catalogue)?,
@@ -432,7 +427,12 @@ impl Site {
         if renderer.hash() == self.ui.renderer.hash() {
             return Ok(None);
         }
-        let parent = self.root().parent().context("preview generation parent")?;
+        let parent = self
+            .directory
+            .as_ref()
+            .and_then(|directory| directory.path().parent())
+            .or_else(|| self.root().parent())
+            .context("preview generation parent")?;
         let directory = tempfile::Builder::new()
             .prefix("ui-snapshot-")
             .tempdir_in(parent)?;
@@ -1374,5 +1374,54 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn repeated_ui_reloads_keep_sibling_directories_when_older_snapshots_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (config, sources, store) =
+            crate::site::tests::fixture(directory.path(), 2, "max_age_days = 30\npwa = false\n");
+        let initial_dir = tempfile::Builder::new()
+            .prefix("snapshot-")
+            .tempdir_in(&scratch)
+            .unwrap();
+        let mut info = crate::site::tests::info(initial_dir.path().join("site"));
+        info.development = true;
+        let cache = PreparationCache::default();
+        let mut current = Arc::new(
+            Site::prepare(&config, &sources, store, directory.path(), info, &cache)
+                .unwrap()
+                .own_directory(initial_dir),
+        );
+        let mut retired = Vec::new();
+        for generation in 1..=7 {
+            let renderer = Renderer::test_source(&format!(
+                "globalThis.aggrRender = () => 'ui-generation-{generation}'; void 0;"
+            ));
+            let next = Arc::new(
+                current
+                    .reload_ui_with_renderer(&config, &cache, renderer)
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(
+                next.directory.as_ref().unwrap().path().parent(),
+                Some(scratch.as_path()),
+                "generation {generation} must stage directly under scratch, not inside the prior snapshot"
+            );
+            retired.push(current);
+            if retired.len() > 4 {
+                retired.remove(0);
+            }
+            current = next;
+        }
+        assert!(
+            current.root().is_dir(),
+            "dropping older UI snapshots must not delete the active snapshot"
+        );
+        let body = current.response("index.html").unwrap().unwrap();
+        assert_eq!(body, b"ui-generation-7");
     }
 }

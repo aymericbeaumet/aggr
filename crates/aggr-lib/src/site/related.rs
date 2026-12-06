@@ -56,6 +56,9 @@ pub fn resolve(items: &[ItemCtx], bodies: &[&str]) -> Vec<Recommendation> {
     // Newest first, so a suggestion is settled before the articles it points back at are resolved.
     let mut inbound = vec![BTreeSet::<usize>::new(); items.len()];
     let mut recommendations = Vec::with_capacity(items.len());
+    let mut score_table = vec![0u64; items.len()];
+    let mut seen_stamp = vec![0u32; items.len()];
+    let mut touched = Vec::with_capacity(256);
     for (index, item) in items.iter().enumerate() {
         let previous = preceding[index];
         let next = following[index];
@@ -74,13 +77,19 @@ pub fn resolve(items: &[ItemCtx], bodies: &[&str]) -> Vec<Recommendation> {
                     .all(|adjacent| identities[adjacent] != identities[candidate])
                 && (reciprocal || !suggesting.contains(&candidate))
         };
-        let mut scores = BTreeMap::<usize, u64>::new();
+        touched.clear();
+        let stamp = (index + 1) as u32;
         for feature in &features[index] {
             let candidates = &postings[feature.as_str()];
             let weight = feature_weight(feature, items.len(), candidates.len());
             for &candidate in candidates {
                 if identities[candidate] != identities[index] {
-                    *scores.entry(candidate).or_default() += weight;
+                    if seen_stamp[candidate] != stamp {
+                        seen_stamp[candidate] = stamp;
+                        score_table[candidate] = 0;
+                        touched.push(candidate);
+                    }
+                    score_table[candidate] += weight;
                 }
             }
         }
@@ -91,26 +100,57 @@ pub fn resolve(items: &[ItemCtx], bodies: &[&str]) -> Vec<Recommendation> {
             if identities[candidate] == identities[index] {
                 continue;
             }
-            let score = scores.entry(candidate).or_default();
-            *score += newest.map_or(0, |newest| recency_bonus(newest, candidate_item.date));
+            if seen_stamp[candidate] != stamp {
+                seen_stamp[candidate] = stamp;
+                score_table[candidate] = 0;
+                touched.push(candidate);
+            }
+            score_table[candidate] +=
+                newest.map_or(0, |newest| recency_bonus(newest, candidate_item.date));
             if candidate_item.source != item.source {
-                *score += CROSS_SOURCE_BONUS;
+                score_table[candidate] += CROSS_SOURCE_BONUS;
             }
         }
-        let mut ranked: Vec<_> = scores.into_iter().collect();
-        ranked.sort_by(|(a_index, a_score), (b_index, b_score)| {
-            b_score
-                .cmp(a_score)
-                .then_with(|| items[*b_index].date.cmp(&items[*a_index].date))
-                .then_with(|| items[*a_index].path.cmp(&items[*b_index].path))
-        });
+        let cmp_candidate = |a: &usize, b: &usize| {
+            score_table[*b]
+                .cmp(&score_table[*a])
+                .then_with(|| items[*b].date.cmp(&items[*a].date))
+                .then_with(|| items[*a].path.cmp(&items[*b].path))
+        };
         let mut articles = Vec::with_capacity(RECOMMENDATION_COUNT);
-        for (candidate, _) in &ranked {
-            if articles.len() == RECOMMENDATION_COUNT {
-                break;
+        const SHORTLIST: usize = 32;
+        if touched.len() > SHORTLIST {
+            let (prefix, _, _) = touched.select_nth_unstable_by(SHORTLIST - 1, cmp_candidate);
+            prefix.sort_unstable_by(cmp_candidate);
+            for &candidate in prefix.iter() {
+                if articles.len() == RECOMMENDATION_COUNT {
+                    break;
+                }
+                if eligible(candidate, &articles, false) {
+                    articles.push(candidate);
+                }
             }
-            if eligible(*candidate, &articles, false) {
-                articles.push(*candidate);
+            if articles.len() < RECOMMENDATION_COUNT {
+                let tail = &mut touched[SHORTLIST..];
+                tail.sort_unstable_by(cmp_candidate);
+                for &candidate in tail.iter() {
+                    if articles.len() == RECOMMENDATION_COUNT {
+                        break;
+                    }
+                    if eligible(candidate, &articles, false) {
+                        articles.push(candidate);
+                    }
+                }
+            }
+        } else {
+            touched.sort_unstable_by(cmp_candidate);
+            for &candidate in &touched {
+                if articles.len() == RECOMMENDATION_COUNT {
+                    break;
+                }
+                if eligible(candidate, &articles, false) {
+                    articles.push(candidate);
+                }
             }
         }
         fill_fallback(&mut articles, items, index, eligible);

@@ -8,9 +8,9 @@ describe('reading header without scroll timelines', () => {
     delete document.body.dataset.kind;
   });
 
-  it('folds over ten rem of scroll', () => {
+  it('folds over twelve rem of scroll', () => {
     expect(foldProgress(0, 16)).toBe(0);
-    expect(foldProgress(80, 16)).toBe(0.5);
+    expect(foldProgress(96, 16)).toBe(0.5);
     expect(foldProgress(400, 16)).toBe(1);
     expect(foldProgress(-10, 16)).toBe(0);
   });
@@ -21,7 +21,7 @@ describe('reading header without scroll timelines', () => {
     const header = document.querySelector('.itemhead') as HTMLElement;
     testTools.spyOn(CSS, 'supports').mockReturnValue(false);
     testTools.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
-    Object.defineProperty(window, 'scrollY', { value: 80, configurable: true });
+    Object.defineProperty(window, 'scrollY', { value: 96, configurable: true });
     testTools.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
       callback(0);
       return 1;
@@ -32,6 +32,10 @@ describe('reading header without scroll timelines', () => {
     Object.defineProperty(window, 'scrollY', { value: 400, configurable: true });
     window.dispatchEvent(new Event('scroll'));
     expect(header.style.getPropertyValue('--header-progress')).toBe('1');
+    const setProperty = testTools.spyOn(header.style, 'setProperty');
+    Object.defineProperty(window, 'scrollY', { value: 520, configurable: true });
+    window.dispatchEvent(new Event('scroll'));
+    expect(setProperty).not.toHaveBeenCalled();
     controller.abort();
     expect(header.style.getPropertyValue('--header-progress')).toBe('');
   });

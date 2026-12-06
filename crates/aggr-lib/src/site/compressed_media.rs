@@ -594,7 +594,19 @@ fn progressive(mut asset: Asset, reduced: bool) -> Result<(Asset, bool)> {
     }
     let limits = MediaLimits::default();
     if u64::from(image.width()) * u64::from(image.height()) <= crate::media::MAX_FULL_WIDTH_PIXELS {
-        let encoded = compact::progressive_image(&image, quality)?;
+        let mut encoded = compact::progressive_image(&image, quality)?;
+        // A publisher's baseline JPEG may already be lower quality than 85; try a high-quality
+        // 75 pass so baseline photos still upgrade to progressive without growing.
+        if !reduced
+            && asset.master_extension == "jpg"
+            && !compact::is_progressive_jpeg(&asset.master_bytes)
+            && encoded.bytes.len() >= asset.master_bytes.len()
+        {
+            let fallback = compact::progressive_image(&image, 75)?;
+            if fallback.bytes.len() < encoded.bytes.len() {
+                encoded = fallback;
+            }
+        }
         if encoded.bytes.len() < asset.master_bytes.len() {
             asset.width = encoded.decoded.width();
             asset.height = encoded.decoded.height();
@@ -603,6 +615,12 @@ fn progressive(mut asset: Asset, reduced: bool) -> Result<(Asset, bool)> {
             asset.master_bytes = encoded.bytes;
             asset.master_extension = "jpg";
         }
+    }
+    if reduced {
+        // Older articles keep one bounded progressive JPEG master so responsive copies never eat
+        // into the build budget, matching `compact::apply`.
+        asset.renditions.clear();
+        return Ok((asset, true));
     }
     let mut remaining = limits
         .max_article_bytes
@@ -980,6 +998,7 @@ mod tests {
         assert_eq!(cached, first);
         let older = progressive_cached(original.clone(), Some(root.path()), true).unwrap();
         assert_eq!(older.width, 1600);
+        assert!(older.renditions.is_empty());
         assert_ne!(older.master_hash, first.master_hash);
         let key = cache_key(
             &original,
@@ -1307,6 +1326,7 @@ mod tests {
         ));
         let output = compact(original.clone()).unwrap();
         assert_eq!(output.master_extension, "jpg");
+        assert!(compact::is_progressive_jpeg(&output.master_bytes));
         assert_eq!((output.width, output.height), (1600, 800));
         assert!(output.master_bytes.len() < original.master_bytes.len());
         assert_eq!(output.source_url, original.source_url);

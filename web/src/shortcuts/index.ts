@@ -179,6 +179,12 @@ export function installShortcuts(): void {
       }
       if ((event.key === 'o' || event.key === 'Enter') && !isArticle()) {
         const link = selectedLink(selection.current);
+        if (event.key === 'Enter' && event.target instanceof Element) {
+          const interactive = event.target.closest(
+            'a[href], button, summary, select, input, textarea, [role="button"], [role="link"]',
+          );
+          if (interactive && interactive !== link) return;
+        }
         if (link) {
           event.preventDefault();
           link.click();

@@ -49,8 +49,9 @@ composite GitHub Action (`action.yml`, install only) and a reusable workflow
   missing assets fail before output promotion. Persist source metadata without credentials.
 - Derived image renditions belong in bounded disposable caches, not new archive commits. Existing
   renditions on retained articles are removed only by explicit storage migration; preserve masters and history.
-  `site.media_image_format` changes publication copies only; progressive JPEG is opt-in and must
-  preserve protected formats, content-addressed URLs, and the default remote policy.
+  `site.media_image_format` changes publication copies only; progressive JPEG is the default and
+  must preserve protected formats, content-addressed URLs, and the default remote policy (`original`
+  opts into lossless publication copies).
 - `config.default.toml` is the source of truth for defaults and must stay in sync with
   `config.rs` (it is embedded and parsed by a test).
 - `aggr init` embeds `examples/starter.toml`: keep that small, explicit starter distinct from
@@ -70,9 +71,9 @@ composite GitHub Action (`action.yml`, install only) and a reusable workflow
 - `VERSION` and `Cargo.toml` `version` must agree; releases are tags `vX.Y.Z`. A stable reusable
   workflow `@vX` selects the greatest published binary in its own major channel at run time;
   binary releases do not move workflow tags. For a new major, publish its binary release before
-  creating its new workflow tag at the same commit. Existing instances keep their major channel. Distribute binaries through GitHub Releases and mise using its
-  `github:aymericbeaumet/aggr` backend, Homebrew's `aymericbeaumet/tap`, and crates.io's `aggr`
-  package. Keep the release jobs and [distribution reference](docs/distribution.md) aligned.
+  creating its new workflow tag at the same commit. Existing instances keep their major channel.
+  Distribute binaries through GitHub Releases, mise's `github:aymericbeaumet/aggr` backend, and
+  Homebrew's `aymericbeaumet/tap`. Keep the release jobs and [distribution](docs/distribution.md) aligned.
   See [migration](docs/sources.md#upgrading-from-112-to-20).
 
 ## Layout
@@ -115,7 +116,7 @@ crates/aggr-lib/src/content_highlight.rs                  bounded build-time syn
 crates/aggr-lib/src/media.rs, media/                      lossless article images; ThumbHash placeholders, srcset, SVG rasters, validation receipts
 crates/aggr-lib/src/media_duration.rs                     strict recording durations shared by feeds and players
 crates/aggr-lib/src/preview.rs, preview/pdf.rs            bounded thumbnails, PDF first pages
-crates/aggr-lib/src/threads.rs, threads/x.rs              ActivityPub and X thread expansion
+crates/aggr-lib/src/threads.rs, threads/{bsky,reddit,x}.rs  ActivityPub, Bluesky, Reddit and X expansion
 crates/aggr-lib/src/discussions.rs                        discussion-network lookups with cached backoff
 crates/aggr-lib/src/cache.rs                              cache roots, the Namespace registry, the render-fingerprint classification
 crates/aggr-lib/src/model.rs                              front matter, dedupe keys, link normalization, file names, blob sha
@@ -554,16 +555,11 @@ See [client development](docs/client.md) for frontend commands, ownership, and s
 - Retention removes owned body/HTML/media files in normal commits; keep manual deletion
   tombstones distinct from policy evictions. See [storage](docs/storage.md).
 
-## Library distribution
+## Library and release checks
 
-- The CLI depends on `crates/aggr-lib`; shared Rust implementation belongs there. `aggr-ui-model`
-  is its published page-contract dependency. Keep aggr/aggr-lib package versions and VERSION aligned.
-- `mise run package` prepares ignored, explicitly included reader assets and resources, then verifies
-  the self-contained crates. Published library builds consume those embedded inputs without Node
-  or repository-relative files. Never commit generated reader bundles.
-- Publish through `.github/workflows/publish.yml`, using the `CARGO_REGISTRY_TOKEN` repository
-  secret for the model, UI compiler, library, and CLI. `.github/workflows/homebrew.yml` updates the shared tap
-  with `HOMEBREW_TAP_TOKEN`; mise uses GitHub release archives directly. See
-  [distribution](docs/distribution.md) for release and retry contracts.
-- Run Rust unit filters with `cargo test -p aggr-lib`; root integration tests exercise the CLI.
-  Include release `dev --help` and native local-feed preview in verification.
+- Keep shared Rust implementation in `crates/aggr-lib` and the page contract in `aggr-ui-model`.
+  Consumers use a path dependency from a checkout. Workspace packages set `publish = false`.
+- `.github/workflows/homebrew.yml` updates the tap with `HOMEBREW_TAP_TOKEN`; mise uses the
+  GitHub release archives directly. See [distribution](docs/distribution.md) for retries.
+- Run focused library tests with `mise exec -- cargo test --locked -p aggr-lib`; root integration
+  tests exercise the CLI. Include release `dev --help` and native local-feed preview in verification.

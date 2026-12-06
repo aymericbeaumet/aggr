@@ -28,6 +28,7 @@
   });
 </script>
 
-<p id="offline-download-status">{summary}</p>
-<p id="offline-empty" hidden={articles.length > 0}>No complete articles are available yet.</p>
-<ul id="offline-articles">{#each articles as article (article.href)}<li><a href={article.href}>{article.title}</a></li>{/each}</ul>
+<p id="offline-download-status" class="muted">{summary}</p>
+<p id="offline-empty" class="empty" hidden={articles.length > 0}>No complete articles are available yet.</p>
+<ul id="offline-articles" class="offline-articles" role="list" hidden={articles.length === 0}>{#each articles as article (article.href)}<li><a href={article.href}>{article.title}</a></li>{/each}</ul>
+<p class="offline-return"><a href={page.base}>Back to feed</a></p>

@@ -592,26 +592,32 @@ async fn article_reading_contracts(client: &Client, fixture: &Fixture) -> Result
         window.scrollTo(0,y);
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const title=head.querySelector('.itemhead-title');
+        const box=title.getBoundingClientRect(), frame=head.getBoundingClientRect();
+        const metaLink=head.querySelector('.meta a');
+        const metaRect=metaLink?.getBoundingClientRect();
+        const metaHit=metaRect ? document.elementFromPoint(metaRect.left + metaRect.width / 2, metaRect.top + metaRect.height / 2) : null;
         return {size:parseFloat(getComputedStyle(title).fontSize) * new DOMMatrixReadOnly(getComputedStyle(title).transform).a,
           metadata:getComputedStyle(head.querySelector('.meta')).display,
-          offset:parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop), bottom:head.getBoundingClientRect().bottom,
+          offset:parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop), bottom:frame.bottom,
           titleBox:head.querySelector('h1').getBoundingClientRect().height,
-          compact:(() => { const node = head.querySelector('.itemhead-title-compact'), box = node.getBoundingClientRect(), frame = head.getBoundingClientRect();
-            return {height:box.height, opacity:parseFloat(getComputedStyle(node).opacity), inside:box.top >= frame.top - 0.5 && box.bottom <= frame.bottom + 0.5,
-              text:node.textContent.trim()}; })(),
-          titleOpacity:parseFloat(getComputedStyle(title).opacity), titleText:title.textContent.trim()};
+          titleHeight:box.height,
+          inside:box.top >= frame.top - 0.5 && box.bottom <= frame.bottom + 0.5,
+          titleOpacity:parseFloat(getComputedStyle(title).opacity),
+          replacement:!!head.querySelector('.itemhead-title-compact'),
+          metaClickable:!metaLink || metaHit?.closest('a') === metaLink};
       }
-      (async () => done({expanded:await sample(0),quarter:await sample(40),half:await sample(80),
-        condensed:await sample(520),reverseHalf:await sample(80),restored:await sample(0)}))();
+      (async () => done({expanded:await sample(0),quarter:await sample(48),half:await sample(96),
+        threeQuarters:await sample(144),condensed:await sample(520),reverseHalf:await sample(96),restored:await sample(0)}))();
     "#, vec![]).await?;
     for (before, after) in [
         ("expanded", "quarter"),
         ("quarter", "half"),
-        ("half", "condensed"),
+        ("half", "threeQuarters"),
+        ("threeQuarters", "condensed"),
     ] {
         assert!(
             reading_header[before]["size"].as_f64() > reading_header[after]["size"].as_f64(),
-            "header title must fold continuously: {reading_header}"
+            "header title must scale continuously: {reading_header}"
         );
     }
     assert_eq!(
@@ -622,22 +628,23 @@ async fn article_reading_contracts(client: &Client, fixture: &Fixture) -> Result
         reading_header["expanded"]["size"],
         reading_header["restored"]["size"]
     );
-    // Folded, the whole title is still there, set smaller across the full width: the large title
-    // gives way to a compact copy, and the header closes to exactly that copy's height.
-    let condensed = &reading_header["condensed"];
-    assert!(
-        (condensed["titleBox"].as_f64().unwrap_or(f64::MAX)
-            - condensed["compact"]["height"].as_f64().unwrap_or_default())
-        .abs()
-            < 1.0
-            && condensed["compact"]["opacity"] == 1.0
-            && condensed["compact"]["inside"] == true
-            && condensed["compact"]["text"] == condensed["titleText"]
-            && condensed["titleOpacity"] == 0.0
-            && reading_header["expanded"]["titleOpacity"] == 1.0
-            && reading_header["expanded"]["compact"]["opacity"] == 0.0,
-        "the folded header shows the whole title, smaller: {reading_header}"
-    );
+    // Scaling happens continuously on the single title heading without ever fading out or
+    // swapping in a replacement copy; its box stays in lockstep with `h1` and metadata links
+    // beneath remain clickable.
+    for state in ["expanded", "quarter", "half", "threeQuarters", "condensed"] {
+        let entry = &reading_header[state];
+        assert!(
+            entry["titleOpacity"] == 1.0
+                && entry["replacement"] == false
+                && entry["inside"] == true
+                && entry["metaClickable"] == true
+                && (entry["titleBox"].as_f64().unwrap_or(f64::MAX)
+                    - entry["titleHeight"].as_f64().unwrap_or_default())
+                .abs()
+                    < 1.0,
+            "the folding header must scale the single title smoothly at {state}: {reading_header}"
+        );
+    }
     assert_ne!(reading_header["condensed"]["metadata"], "none");
     // `scroll-padding-top` clears the bar that never moves. The folding header above an article is
     // only knowable by measuring it, which reading must not do per frame, so the reader corrects a
@@ -660,7 +667,7 @@ async fn article_reading_contracts(client: &Client, fixture: &Fixture) -> Result
         window.scrollTo(0,0); window.dispatchEvent(new Event('resize'));
         await frame(); await frame(); await frame();
         const samples=[];
-        for(let y=0;y<=160;y+=4){
+        for(let y=0;y<=192;y+=4){
           window.scrollTo(0,y); await frame(); await frame();
           samples.push(head.getBoundingClientRect().height);
         }

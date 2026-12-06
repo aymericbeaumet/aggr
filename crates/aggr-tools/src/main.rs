@@ -2,7 +2,6 @@ mod check;
 mod client_test;
 mod dev;
 mod distribution;
-mod package;
 mod vendor;
 
 use std::path::{Path, PathBuf};
@@ -29,14 +28,11 @@ pub fn command(command: &mut Command) -> Result<()> {
 async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(action) = args.next() else {
-        bail!(
-            "usage: aggr-tools <dev|build|check|client-test|package|publish|homebrew|msrv|verify-release>"
-        );
+        bail!("usage: aggr-tools <dev|build|check|client-test|homebrew|verify-release>");
     };
     let args: Vec<String> = args.collect();
     match action.as_str() {
         "dev" => dev::run(args).await,
-        "setup" => package::setup(),
         "vendor" => vendor::run(args).await,
         "check" | "client-check" => check::run(args).await,
         "client-test" => client_test::run(args).await,
@@ -51,11 +47,8 @@ async fn run() -> Result<()> {
             println!("{result:?}");
             Ok(())
         }
-        "package" => package::run(args).await,
-        "publish" => distribution::publish(args).await,
         "homebrew" => distribution::homebrew(args).await,
-        "msrv" => package::msrv(args),
-        "verify-release" => package::verify_release(args),
+        "verify-release" => distribution::verify_release(args),
         _ => bail!("unknown development command {action}"),
     }
 }

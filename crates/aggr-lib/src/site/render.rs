@@ -4,12 +4,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aggr_ui_model::{ClientAssets, RenderRequest};
 use anyhow::{Context as _, Result, anyhow};
-use rquickjs::{Context, Ctx, Function, Runtime};
+use rquickjs::{Context, Ctx, Function, Persistent, Runtime};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
@@ -63,12 +63,19 @@ impl Renderer {
         if let Some(root) = std::env::var_os("AGGR_UI_DIR") {
             return Self::from_current(Path::new(&root));
         }
-        Self::from_files(
-            UI_FILES
-                .iter()
-                .map(|(name, bytes)| ((*name).to_owned(), Arc::from(*bytes)))
-                .collect(),
-        )
+        static EMBEDDED: OnceLock<Result<Renderer, String>> = OnceLock::new();
+        EMBEDDED
+            .get_or_init(|| {
+                Self::from_files(
+                    UI_FILES
+                        .iter()
+                        .map(|(name, bytes)| ((*name).to_owned(), Arc::from(*bytes)))
+                        .collect(),
+                )
+                .map_err(|err| format!("{err:#}"))
+            })
+            .clone()
+            .map_err(|message| anyhow!("{message}"))
     }
 
     /// Load the pointer once, then retain all bytes from that immutable generation.
@@ -190,9 +197,45 @@ impl Renderer {
     }
 
     pub fn render_page(&self, request: &RenderRequest) -> Result<String> {
-        let json = serde_json::to_string(request).context("serializing reader page")?;
-        self.render_json(&json)
-            .with_context(|| format!("rendering {}", request.page.path))
+        // Pre-serialize `#aggr-page` once in Rust so QuickJS never re-stringifies the model, and
+        // keep multi-KB article HTML out of the JS heap by passing a sentinel that Rust splices.
+        let page_json = escape_script_json(
+            &serde_json::to_string(&request.page).context("serializing reader page model")?,
+        );
+        let sentinel = if request.body_html.is_empty() {
+            None
+        } else {
+            Some(unique_body_sentinel(&page_json, &request.body_html))
+        };
+        #[derive(serde::Serialize)]
+        struct QuickJsRequest<'a> {
+            page: &'a aggr_ui_model::ClientPage,
+            body_html: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            bootstrap: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            preference_rules:
+                Option<&'a std::collections::BTreeMap<&'static str, aggr_ui_model::BootstrapRule>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            schema: Option<&'a serde_json::Value>,
+            page_json: &'a str,
+        }
+        let wire = QuickJsRequest {
+            page: &request.page,
+            body_html: sentinel.as_deref().unwrap_or(""),
+            bootstrap: request.bootstrap.as_deref(),
+            preference_rules: request.preference_rules.as_ref(),
+            schema: request.schema.as_ref(),
+            page_json: &page_json,
+        };
+        let json = serde_json::to_string(&wire).context("serializing reader page")?;
+        let rendered = self
+            .render_json(&json)
+            .with_context(|| format!("rendering {}", request.page.path))?;
+        Ok(match sentinel {
+            Some(marker) => rendered.replacen(&marker, &request.body_html, 1),
+            None => rendered,
+        })
     }
 
     fn render_json(&self, json: &str) -> Result<String> {
@@ -269,6 +312,7 @@ thread_local! {
 }
 
 struct Javascript {
+    render_fn: Persistent<Function<'static>>,
     context: Context,
     deadline: Rc<Cell<Option<Instant>>>,
     _runtime: Runtime,
@@ -291,16 +335,18 @@ impl Javascript {
         })));
         let context = Context::full(&runtime).context("creating reader JavaScript context")?;
         deadline.set(Some(Instant::now() + Duration::from_secs(10)));
-        context.with(|ctx| {
+        let render_fn = context.with(|ctx| {
             ctx.eval::<(), _>(source)
                 .map_err(|error| javascript_error(&ctx, error))?;
-            ctx.globals()
-                .get::<_, Function>("aggrRender")
-                .map(|_| ())
-                .map_err(|error| javascript_error(&ctx, error))
+            let render: Function = ctx
+                .globals()
+                .get("aggrRender")
+                .map_err(|error| javascript_error(&ctx, error))?;
+            Ok::<_, anyhow::Error>(Persistent::save(&ctx, render))
         })?;
         deadline.set(None);
         Ok(Self {
+            render_fn,
             context,
             deadline,
             _runtime: runtime,
@@ -311,9 +357,10 @@ impl Javascript {
         self.deadline
             .set(Some(Instant::now() + Duration::from_secs(10)));
         let result = self.context.with(|ctx| {
-            let render: Function = ctx
-                .globals()
-                .get("aggrRender")
+            let render = self
+                .render_fn
+                .clone()
+                .restore(&ctx)
                 .map_err(|error| javascript_error(&ctx, error))?;
             render
                 .call::<_, String>((json,))
@@ -321,6 +368,37 @@ impl Javascript {
         });
         self.deadline.set(None);
         result
+    }
+}
+
+fn escape_script_json(raw: &str) -> String {
+    if !raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'&')) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 32);
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unique_body_sentinel(page_json: &str, body_html: &str) -> String {
+    let mut counter = 0u32;
+    loop {
+        let candidate = if counter == 0 {
+            "__AGGR_BODY_HTML_SENTINEL__".to_owned()
+        } else {
+            format!("__AGGR_BODY_HTML_SENTINEL_{counter}__")
+        };
+        if !page_json.contains(&candidate) && !body_html.contains(&candidate) {
+            return candidate;
+        }
+        counter += 1;
     }
 }
 

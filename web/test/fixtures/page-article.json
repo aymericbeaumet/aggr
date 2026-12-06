@@ -211,15 +211,12 @@
     "language": "en",
     "pwa": false,
     "title": "Reader",
-    "hermetic": false,
-    "preference_rules": {}
+    "hermetic": false
   },
   "title": "Everything on: preview, category, via & discussion",
   "head": {
     "title": "Everything on: preview, category, via & discussion",
     "meta": [],
-    "links": [],
-    "schema": null,
-    "bootstrap": "../../../assets/app/bootstrap.js"
+    "links": []
   }
 }

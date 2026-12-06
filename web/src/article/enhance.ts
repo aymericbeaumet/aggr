@@ -1,4 +1,5 @@
 import type { Attachment } from 'svelte/attachments';
+import type { ClientNeighbor } from '@aggr-model/ClientNeighbor';
 import type { ClientRow } from '@aggr-model/ClientRow';
 import { navigation } from '../navigation';
 import { page } from '../state/page.svelte';
@@ -16,7 +17,8 @@ import { installSwipes } from './swipes';
 
 export type EnhanceOptions = {
   next: ClientRow | null;
-  previous: ClientRow | null;
+  previous: ClientNeighbor | null;
+  bodyNode?: HTMLElement | null;
 };
 
 /** What the media chunk knows how to drive. */
@@ -33,6 +35,13 @@ function safely(label: string, run: () => void): void {
 
 export function enhance(options: EnhanceOptions): Attachment<HTMLElement> {
   return (node) => {
+    if (options.bodyNode) {
+      const target = node.querySelector('[data-article-body]');
+      if (target) {
+        const adopted = Array.from(options.bodyNode.childNodes, (child) => document.adoptNode(child));
+        target.replaceChildren(...adopted);
+      }
+    }
     const controller = new AbortController();
     const { signal } = controller;
     const root = page.root || document.baseURI;

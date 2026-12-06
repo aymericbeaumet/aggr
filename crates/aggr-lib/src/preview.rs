@@ -615,10 +615,9 @@ pub fn thumbnail(bytes: &[u8], alt: Option<String>) -> Result<Thumbnail> {
     small.apply_orientation(orientation);
     let color = dominant_color(&small);
     let transparent = small.has_alpha() && small.pixels().any(|(_, _, pixel)| pixel[3] < 255);
-    let mut output = Vec::new();
-    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut output);
-    if transparent {
-        encoder
+    let (output, extension) = if transparent {
+        let mut output = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut output)
             .encode(
                 small.as_bytes(),
                 small.width(),
@@ -626,23 +625,18 @@ pub fn thumbnail(bytes: &[u8], alt: Option<String>) -> Result<Thumbnail> {
                 small.color().into(),
             )
             .context("encoding transparent preview")?;
+        (output, "webp")
     } else {
-        let rgb = small.to_rgb8();
-        encoder
-            .encode(
-                &rgb,
-                small.width(),
-                small.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .context("encoding preview")?;
-    }
+        let encoded = crate::media::compact::progressive_image(&small, 85)
+            .context("encoding progressive preview")?;
+        (encoded.bytes, "jpg")
+    };
     if output.len() > MAX_BYTES {
         bail!("encoded preview exceeds size limit");
     }
     Ok(Thumbnail {
         bytes: output,
-        extension: "webp",
+        extension,
         width: small.width(),
         height: small.height(),
         alt: clean_alt(alt.as_deref()),
@@ -923,16 +917,17 @@ mod tests {
     }
 
     #[test]
-    fn opaque_thumbnail_uses_lossless_webp_with_correct_aspect_ratio() {
+    fn opaque_thumbnail_uses_progressive_jpeg_with_correct_aspect_ratio() {
         let preview = thumbnail(&png(640, 400, 255), Some("Cover".into())).unwrap();
         assert_eq!(
             (preview.width, preview.height, preview.extension),
-            (256, 160, "webp")
+            (256, 160, "jpg")
         );
+        assert!(crate::media::compact::is_progressive_jpeg(&preview.bytes));
         assert!(preview.bytes.len() <= MAX_BYTES);
         assert_eq!(
             validate_stored(&preview.bytes, &preview.metadata("item")).unwrap(),
-            "webp"
+            "jpg"
         );
         assert_eq!(preview.color, "#285a8c");
     }
@@ -1004,7 +999,8 @@ mod tests {
             .encode_frames([image::Frame::new(red), image::Frame::new(green)])
             .unwrap();
         let preview = thumbnail(&bytes, None).unwrap();
-        assert_eq!(preview.extension, "webp");
+        assert_eq!(preview.extension, "jpg");
+        assert!(crate::media::compact::is_progressive_jpeg(&preview.bytes));
         let decoded = image::load_from_memory(&preview.bytes).unwrap().to_rgb8();
         let pixel = decoded.get_pixel(10, 10);
         assert!(pixel[0] > 200 && pixel[1] < 30);

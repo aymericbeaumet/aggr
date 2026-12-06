@@ -31,7 +31,6 @@ pub struct ClientSite {
     /// Whether a manifest and service worker were built.
     pub pwa: bool,
     pub hermetic: bool,
-    pub preference_rules: std::collections::BTreeMap<&'static str, BootstrapRule>,
     pub discussions: Vec<DiscussionLinkCtx>,
     /// The first nine feed entries, for the `g 1` … `g 9` shortcuts.
     pub entries: Vec<String>,
@@ -158,6 +157,13 @@ pub struct ClientPlaceholder {
     pub data_url: String,
 }
 
+/// Minimal link target for an adjacent article when the page needs only its destination URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct ClientNeighbor {
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct ClientArticle {
@@ -168,7 +174,7 @@ pub struct ClientArticle {
     pub has_margin_notes: bool,
     pub media: Option<ClientMedia>,
     pub lead: Option<ClientLead>,
-    pub previous: Option<ClientRow>,
+    pub previous: Option<ClientNeighbor>,
     pub next: Option<ClientRow>,
     pub recommended: Vec<ClientRow>,
 }
@@ -393,12 +399,27 @@ pub struct ResourceLink {
     pub label: String,
     pub url: String,
 }
-/// The article body is supplied to the renderer, never copied into the embedded page model.
+/// The article body and SSR-only `<head>` payloads are supplied to the renderer, never duplicated
+/// into the embedded `#aggr-page` browser model.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct RenderRequest {
     pub page: ClientPage,
     pub body_html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub bootstrap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub preference_rules: Option<std::collections::BTreeMap<&'static str, BootstrapRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub schema: Option<serde_json::Value>,
+    /// Pre-escaped JSON for `<script id="aggr-page">` supplied by Rust so QuickJS skips
+    /// re-serializing `page`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub page_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -407,16 +428,22 @@ pub struct ClientHead {
     pub title: String,
     pub meta: Vec<ClientMeta>,
     pub links: Vec<ClientLink>,
-    pub schema: Option<serde_json::Value>,
-    pub bootstrap: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct ClientMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub http_equiv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub id: Option<String>,
     pub content: String,
 }
@@ -426,8 +453,14 @@ pub struct ClientMeta {
 pub struct ClientLink {
     pub rel: String,
     pub href: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
     pub sizes: Option<String>,
 }
 
@@ -522,6 +555,10 @@ mod tests {
                 head: ClientHead::default(),
             },
             body_html: "<p>One archived body</p>".into(),
+            bootstrap: None,
+            preference_rules: None,
+            schema: None,
+            page_json: None,
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["body_html"], "<p>One archived body</p>");

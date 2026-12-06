@@ -15,6 +15,24 @@ export interface WorkerHandlers {
   message(event: MessageEventLike): void;
 }
 
+async function sweepStaleSearchAssets(ctx: WorkerContext): Promise<void> {
+  const current = ctx.config.search_manifest?.version;
+  if (!current) return;
+  const assets = await ctx.caches.open(ctx.names.assets);
+  const prefix = `${ctx.scopePath}pagefind/`;
+  const keys = await assets.keys();
+  await Promise.all(
+    keys
+      .filter((request) => {
+        const pathname = new URL(request.url).pathname;
+        if (!pathname.startsWith(prefix)) return false;
+        const version = pathname.slice(prefix.length).split('/')[0];
+        return /^[0-9a-f]{64}$/.test(version) && version !== current;
+      })
+      .map((request) => assets.delete(request)),
+  );
+}
+
 export function lifecycle(ctx: WorkerContext): WorkerHandlers {
   return {
     install(event) {
@@ -71,11 +89,12 @@ export function lifecycle(ctx: WorkerContext): WorkerHandlers {
           if (ctx.navigationPreload) await ctx.navigationPreload.enable().catch(() => {});
           const names = await ctx.caches.keys();
           await Promise.all(names.filter((name) => stale(ctx.names, name)).map((name) => ctx.caches.delete(name)));
+          await sweepStaleSearchAssets(ctx);
           await ctx.clients.claim();
           const settings = await ctx.caches.open(ctx.names.offlineSettings);
           const saved = await settings.match(offlineUrl(ctx, '__offline_count'));
           const count = saved ? Number(await saved.text()) : ctx.config.offline_count;
-          await configureOffline(ctx, validOfflineCount(count) ? count : ctx.config.offline_count);
+          void configureOffline(ctx, validOfflineCount(count) ? count : ctx.config.offline_count);
         })(),
       );
     },

@@ -107,8 +107,7 @@
         <form class="feed-search" id="search-form" action={urlFor(base, '')} method="get" role="search" onsubmit={(event) => { event.preventDefault(); search.drive((driver) => driver.submit()); }}>
           <label class="sr-only" for="q">Search articles</label>
           <div class="search-input-line">
-            <!-- svelte-ignore a11y_role_has_required_aria_props -->
-            <input id="q" type="search" name="q" {value} placeholder="Search articles, sources, categories…" autocomplete="off" spellcheck="false" role="combobox" aria-expanded={expanded ? 'true' : 'false'} aria-autocomplete="list" aria-activedescendant={expanded ? `search-completion-${search.highlighted}` : undefined} aria-describedby="search-query-help" data-page-search aria-keyshortcuts="Meta+K Control+K" oninput={input} onchange={input} onkeydown={keydown} onkeyup={moved} onclick={moved} onselect={moved} onfocus={focus} onblur={blur} oncompositionstart={(event) => composition(true, event)} oncompositionend={(event) => composition(false, event)}>
+            <input id="q" type="search" name="q" {value} placeholder="Search articles, sources, categories…" autocomplete="off" spellcheck="false" role="combobox" aria-controls="search-completions" aria-expanded={expanded ? 'true' : 'false'} aria-autocomplete="list" aria-activedescendant={expanded ? `search-completion-${search.highlighted}` : undefined} aria-describedby="search-query-help" data-page-search aria-keyshortcuts="Meta+K Control+K" oninput={input} onchange={input} onkeydown={keydown} onkeyup={moved} onclick={moved} onselect={moved} onfocus={focus} onblur={blur} oncompositionstart={(event) => composition(true, event)} oncompositionend={(event) => composition(false, event)}>
             <button type="button" class="search-clear" aria-label="Clear search" hidden={!search.clearable} onclick={() => search.drive((driver) => driver.clear())}>×</button>
           </div>
         </form>

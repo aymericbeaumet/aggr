@@ -18,10 +18,12 @@ const request = (url: string, over: Partial<RequestLike> = {}): RequestLike => (
 });
 
 describe('classify', () => {
-  it('leaves other methods, origins and scopes to the browser', () => {
+  it('leaves other methods, origins, scopes, event streams and dev endpoints to the browser', () => {
     expect(classify(request('items/a/', { method: 'POST' }), origin, scopePath)).toBeNull();
     expect(classify(request('https://elsewhere.invalid/archive/items/a/'), origin, scopePath)).toBeNull();
     expect(classify(request('https://reader.invalid/other/items/a/'), origin, scopePath)).toBeNull();
+    expect(classify(request('__aggr/reload'), origin, scopePath)).toBeNull();
+    expect(classify(request('events', { headers: new Headers({ accept: 'text/event-stream' }) }), origin, scopePath)).toBeNull();
   });
 
   it('treats navigations and HTML requests as pages', () => {
@@ -138,12 +140,19 @@ describe('assetResponse and trim', () => {
     expect(await assets.keys()).toHaveLength(1);
   });
 
-  it('does not remember error responses', async () => {
+  it('does not remember error responses, non-200 responses, no-store responses, or oversized runtime assets', async () => {
     const { ctx, state, storage } = harness();
     state.network = async () => new Response('missing', { status: 404 });
     const response = await assetResponse(ctx, new Request(`${scope}assets/app/x-0123456789ab.js`), ctx.names.assets, 2);
     expect(response.status).toBe(404);
+    state.network = async () => new Response('partial', { status: 206 });
+    expect((await assetResponse(ctx, new Request(`${scope}assets/images/${sha1}.webp`), ctx.names.assets, 2)).status).toBe(206);
+    state.network = async () => new Response('huge', { status: 200, headers: { 'content-length': String(5 * 1024 * 1024) } });
+    expect((await assetResponse(ctx, new Request(`${scope}assets/documents/${sha1}.pdf`), ctx.names.assets, 2)).status).toBe(200);
+    state.network = async () => new Response('private', { status: 200, headers: { 'cache-control': 'no-store' } });
+    expect((await pageResponse(ctx, new Request(`${scope}items/private/`))).status).toBe(200);
     expect(await (await storage.open(ctx.names.assets)).keys()).toHaveLength(0);
+    expect(await (await storage.open(ctx.names.pages)).keys()).toHaveLength(0);
   });
 });
 
@@ -250,5 +259,39 @@ describe('handleFetch', () => {
     expect(await (await page.responded())?.text()).toBe(`${scope}items/a/`);
     expect(await (await storage.open(ctx.names.pages)).keys()).toHaveLength(1);
     expect(PAGE_LIMIT).toBe(200);
+  });
+
+  it('skips enumerating offline search caches for regular images and pages', async () => {
+    const { ctx, storage } = harness();
+    let keysCalls = 0;
+    const originalKeys = storage.keys.bind(storage);
+    storage.keys = async () => {
+      keysCalls += 1;
+      return originalKeys();
+    };
+    const imageUrl = `${scope}assets/images/${sha1}.jpg`;
+    await (await storage.open(ctx.names.assets)).put(imageUrl, new Response('img'));
+    expect(await (await assetResponse(ctx, new Request(imageUrl), ctx.names.assets, 2)).text()).toBe('img');
+    expect(keysCalls).toBe(0);
+    // Pagefind assets still search the offline search caches when needed.
+    const pfUrl = `${scope}pagefind/${sha256}/index.pf_fragment`;
+    await (await storage.open(`${ctx.names.offlineSearchPrefix}v1`)).put(pfUrl, new Response('pf'));
+    expect(await (await assetResponse(ctx, new Request(pfUrl), ctx.names.assets, 2)).text()).toBe('pf');
+    expect(keysCalls).toBe(1);
+  });
+
+  it('short-circuits cached pages immediately when navigator.onLine is false', async () => {
+    const { ctx, requests, storage } = harness();
+    const url = `${scope}items/a/`;
+    await (await storage.open(ctx.names.pages)).put(url, new Response('cached offline'));
+    const previous = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+    try {
+      expect(await (await pageResponse(ctx, new Request(url))).text()).toBe('cached offline');
+      expect(requests).toHaveLength(0);
+    } finally {
+      if (previous) Object.defineProperty(navigator, 'onLine', previous);
+      else Reflect.deleteProperty(navigator, 'onLine');
+    }
   });
 });

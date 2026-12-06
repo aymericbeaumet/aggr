@@ -5,7 +5,11 @@ person can use, with a working original link and enough context to understand wh
 
 ## Introduce the project
 
-A short description you can adapt when sharing aggr:
+Suggested Show HN title
+
+> Show HN: aggr, a feed reader that archives articles as Markdown in Git
+
+A short description you can adapt for the first comment or a Reddit post:
 
 > aggr is a feed reader that saves captured articles as Markdown in a Git branch and publishes a
 > searchable static site. A scheduled job keeps it up to date; the reader needs no database or
@@ -13,7 +17,9 @@ A short description you can adapt when sharing aggr:
 
 Pair the [repository](https://github.com/aymericbeaumet/aggr) with the
 [live reader](https://aggr.aymericbeaumet.com), so people can try it before setting anything up.
-The README includes desktop and phone screenshots, local preview commands, and
+Use the [archived Ghostty article](https://aggr.aymericbeaumet.com/items/mitchellh-com/2025-12-03-ghostty-is-now-non-profit/)
+and its [Markdown in Git](https://github.com/aymericbeaumet/aggr-instance/blob/fe3238bc3893f17109bab9ff32ac711bc3d9c1a0/items/mitchellh-com/2025/12/2025-12-03-ghostty-is-now-non-profit.md?plain=1)
+to show what the reader keeps. The README includes screenshots and
 [setup instructions](../readme.md#create-your-reader).
 
 For a Hacker News or Reddit introduction, lead with the concrete workflow or problem that made

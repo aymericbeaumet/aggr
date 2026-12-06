@@ -141,13 +141,15 @@ impl PreparedMarkdown {
     /// policy are always applied by the current build.
     pub(crate) fn cached(markdown: &str, root: &std::path::Path) -> Self {
         use sha1::Digest as _;
+        let fp = crate::cache::prepared_markdown_fingerprint();
         let mut hash = sha1::Sha1::new();
-        hash.update(crate::cache::prepared_markdown_fingerprint().as_bytes());
+        hash.update(fp.as_bytes());
         hash.update([0]);
         hash.update(markdown.as_bytes());
         let key = hex::encode(hash.finalize());
         let path = crate::cache::Namespace::PreparedMarkdown
             .dir(root)
+            .join(fp)
             .join(format!("{key}.json"));
         const MAX_BYTES: usize = 32 * 1024 * 1024;
         if let Ok(Some(bytes)) = crate::cache::read_bounded_regular(&path, MAX_BYTES)
@@ -433,7 +435,8 @@ pub fn anchor_headings(html: &str, article_url: Option<&Url>) -> String {
             continue;
         };
         let closing = format!("</{}>", tag.name);
-        let Some(inner_len) = html[start + open_end..].to_ascii_lowercase().find(&closing) else {
+        let Some(inner_len) = find_ascii_case_insensitive(&html[start + open_end..], &closing)
+        else {
             out.push_str(&html[position..start + open_end]);
             position = start + open_end;
             continue;
@@ -664,11 +667,43 @@ fn markdown_options() -> comrak::Options<'static> {
     options
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    if let Some(pos) = haystack.find(needle_lower) {
+        return Some(pos);
+    }
+    let bytes = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return None;
+    }
+    bytes
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn enhance_rendered_images(
     html: &str,
     images: &[LocalImage],
     dimensions: &[ImageDimensions],
 ) -> String {
+    let mut local_by_url =
+        std::collections::HashMap::<String, &LocalImage>::with_capacity(images.len());
+    for candidate in images {
+        if candidate.width > 0 && candidate.height > 0 {
+            local_by_url
+                .entry(normalized_image_url(&candidate.source))
+                .or_insert(candidate);
+        }
+    }
+    let mut hint_by_url =
+        std::collections::HashMap::<String, (u32, u32)>::with_capacity(dimensions.len());
+    for hint in dimensions {
+        if hint.width > 0 && hint.height > 0 {
+            hint_by_url
+                .entry(normalized_image_url(&hint.source))
+                .or_insert((hint.width, hint.height));
+        }
+    }
     let mut out = String::with_capacity(html.len() + images.len() * 160);
     let mut position = 0;
     let mut image_index = 0;
@@ -687,7 +722,12 @@ fn enhance_rendered_images(
             return out;
         };
         let original = &html[start..start + end];
-        out.push_str(&render_image_tag(original, image_index, images, dimensions));
+        out.push_str(&render_image_tag(
+            original,
+            image_index,
+            &local_by_url,
+            &hint_by_url,
+        ));
         image_index += 1;
         position = start + end;
     }
@@ -760,14 +800,13 @@ fn group_captioned_figures(html: &str) -> String {
 fn render_image_tag(
     tag: &str,
     index: usize,
-    images: &[LocalImage],
-    hints: &[ImageDimensions],
+    images: &std::collections::HashMap<String, &LocalImage>,
+    hints: &std::collections::HashMap<String, (u32, u32)>,
 ) -> String {
+    static IMG_SELECTOR: OnceLock<Selector> = OnceLock::new();
+    let selector = IMG_SELECTOR.get_or_init(|| Selector::parse("img").expect("valid img selector"));
     let fragment = Html::parse_fragment(tag);
-    let Ok(selector) = Selector::parse("img") else {
-        return tag.to_string();
-    };
-    let Some(image) = fragment.select(&selector).next() else {
+    let Some(image) = fragment.select(selector).next() else {
         return tag.to_string();
     };
     let Some(source) = image.value().attr("src") else {
@@ -778,23 +817,13 @@ fn render_image_tag(
     let alt = image.value().attr("alt").unwrap_or_default();
     let title = image.value().attr("title");
     let key = normalized_image_url(source);
-    let local = images
-        .iter()
-        .find(|candidate| normalized_image_url(&candidate.source) == key)
-        .filter(|candidate| candidate.width > 0 && candidate.height > 0);
+    let local = images.get(&key).copied();
     let loading = if index == 0 { "eager" } else { "lazy" };
     let priority = if index == 0 { "high" } else { "low" };
     let intrinsic = local
         .map(|local| (local.width, local.height))
         .or_else(|| image_size(image.value().attr("width"), image.value().attr("height")))
-        .or_else(|| {
-            hints
-                .iter()
-                .find(|hint| {
-                    normalized_image_url(&hint.source) == key && hint.width > 0 && hint.height > 0
-                })
-                .map(|hint| (hint.width, hint.height))
-        })
+        .or_else(|| hints.get(&key).copied())
         .or_else(|| badge.then_some((160, 24)));
     let dimensions = intrinsic
         .map(|(width, height)| format!(" width=\"{width}\" height=\"{height}\""))
@@ -1364,13 +1393,16 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         let cold = PreparedMarkdown::cached(markdown, directory.path());
-        let path =
-            std::fs::read_dir(crate::cache::Namespace::PreparedMarkdown.dir(directory.path()))
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
+        let path = std::fs::read_dir(
+            crate::cache::Namespace::PreparedMarkdown
+                .dir(directory.path())
+                .join(crate::cache::prepared_markdown_fingerprint()),
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
         let original = std::fs::read(&path).unwrap();
         #[cfg(unix)]
         let inode = {

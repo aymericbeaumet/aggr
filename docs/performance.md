@@ -352,12 +352,12 @@ Previously visited pages and small assets remain available from a bounded proxy 
 worker handoff. Uncached page navigation waits for replacement readiness, with a 30-second
 deadline and at most 64 waiting requests. Aborted requests and shutdown release their slots.
 
-`mise run check` verifies formatting, then runs the frontend checks alongside Rust validation. Rust linting
-finishes before tests begin, avoiding competing Cargo processes and target-directory locks.
+`mise run check` runs formatting and workflow checks, then Rust linting and tests, followed by
+frontend checks. The sequential order keeps Cargo processes from competing for the build directory.
 The CLI is a thin consumer of `crates/aggr-lib`. Executable frontend inputs share a bounded,
 content-addressed artifact cache across Cargo and frontend tests. Test-only frontend edits do
-not rebuild the production bundles. `mise run dependencies` explicitly repairs locked packages,
-including when Cargo considers the Rust artifacts fresh.
+not rebuild the production bundles. `mise run setup` reinstalls any missing pinned tools and
+fetches the locked Cargo dependencies.
 Compiler parallelism remains under Cargo's control. Build, run, lint, and test mise tasks use
 `--locked` so verification cannot silently update dependency versions.
 

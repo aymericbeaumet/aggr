@@ -147,15 +147,12 @@
     "language": "en",
     "pwa": false,
     "title": "Reader",
-    "hermetic": false,
-    "preference_rules": {}
+    "hermetic": false
   },
   "title": "Blog",
   "head": {
     "title": "Blog",
     "meta": [],
-    "links": [],
-    "schema": null,
-    "bootstrap": "../../../../assets/app/bootstrap.js"
+    "links": []
   }
 }

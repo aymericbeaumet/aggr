@@ -5,11 +5,13 @@ import { fetchEntry } from './caches';
 import { broadcastOfflineStatus, disabledSearchStatus, offlineUrl, type WorkerContext } from './context';
 import { validOfflineCount, type OfflineStatus } from './messages';
 import { commitSelection, completeItems, localOfflineItem, pruneSelection, readSelection, resourceKey, storedResource, validPageRevision } from './protected';
+import { immutable } from './routing';
 import { configureOfflineSearch, restoreSearch } from './search';
 import type { OfflineItem, ResourceEntry } from './types';
 
-/** How many articles download at once; each slot fetches one resource at a time. */
+/** How many articles download at once, and how many media renditions per article run in parallel. */
 const DOWNLOAD_SLOTS = 6;
+const MEDIA_CONCURRENCY = 3;
 
 /** The published article catalog. A zero download count never asks for it. */
 async function catalog(ctx: WorkerContext, signal?: AbortSignal): Promise<OfflineItem[]> {
@@ -141,6 +143,7 @@ async function saveSelection(
       result.total = selected.length;
     }
     const pages = await ctx.caches.open(names.offlinePages);
+    const runtimeAssets = await ctx.caches.open(names.assets);
     // Shared images share their in-flight promise, keyed by revision as well as URL.
     const saveResource = (entry: ResourceEntry): Promise<void> => {
       const key = resourceKey(ctx, entry);
@@ -149,7 +152,12 @@ async function saveSelection(
       const pending = (async () => {
         if (await pages.match(key)) return;
         const legacy = await storedResource(ctx, entry, pages);
-        const response = legacy ?? await fetchEntry(ctx.fetch, offlineUrl(ctx, entry.url), ctx.timeouts.precache, signal);
+        const url = offlineUrl(ctx, entry.url);
+        let cachedAsset: Response | undefined;
+        if (!legacy && immutable(ctx.scopePath, new URL(url).pathname)) {
+          cachedAsset = await runtimeAssets.match(url);
+        }
+        const response = legacy ?? cachedAsset?.clone() ?? await fetchEntry(ctx.fetch, url, ctx.timeouts.precache, signal);
         if (!await validPageRevision(ctx, entry, response)) throw new Error('article revision changed');
         if (superseded()) throw new DOMException('aborted', 'AbortError');
         await pages.put(key, response);
@@ -157,17 +165,27 @@ async function saveSelection(
       resources.set(key, pending);
       return pending;
     };
+    const saveMedia = async (entries: ResourceEntry[]): Promise<void> => {
+      let cursor = 0;
+      const workers = Math.min(MEDIA_CONCURRENCY, entries.length);
+      await Promise.all(
+        Array.from({ length: workers }, async () => {
+          while (cursor < entries.length && !superseded()) {
+            await saveResource(entries[cursor++]);
+          }
+        }),
+      );
+    };
     const saveNext = async (): Promise<void> => {
       while (next < selected.length && !superseded()) {
         const item = selected[next++];
         const page = offlineUrl(ctx, item.url);
-        // Renditions first; the committed selection remains unchanged throughout staging.
-        const ordered = [
-          ...item.resources.filter((entry) => offlineUrl(ctx, entry.url) !== page),
-          ...item.resources.filter((entry) => offlineUrl(ctx, entry.url) === page),
-        ];
+        // Renditions first in bounded parallel batches, then the article page itself last.
+        const media = item.resources.filter((entry) => offlineUrl(ctx, entry.url) !== page);
+        const pageEntries = item.resources.filter((entry) => offlineUrl(ctx, entry.url) === page);
         try {
-          for (const entry of ordered) await saveResource(entry);
+          await saveMedia(media);
+          for (const entry of pageEntries) await saveResource(entry);
           complete.push(item);
         } catch {
           result.failed += 1;
@@ -183,11 +201,17 @@ async function saveSelection(
       if (result.failed) {
         // Legacy bodies are copied into the new cache before committing, so an overlapping
         // previous worker cannot prune resources the new selection depends on.
+        let backfillFailed = false;
         for (const item of previousComplete) {
           if (complete.length >= count || complete.some((entry) => entry.url === item.url)) continue;
-          for (const entry of item.resources) await saveResource(entry);
-          complete.push(item);
+          try {
+            for (const entry of item.resources) await saveResource(entry);
+            complete.push(item);
+          } catch {
+            backfillFailed = true;
+          }
         }
+        if (complete.length === 0 && backfillFailed) throw new Error('offline backfill failed');
       }
       if (!superseded()) {
         complete.sort((a, b) => (order.get(a.url) ?? Infinity) - (order.get(b.url) ?? Infinity));

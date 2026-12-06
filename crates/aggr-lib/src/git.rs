@@ -303,15 +303,17 @@ impl Repo {
         let has_local_branch = rev_parse(&self.root, &local_ref)?.is_some();
 
         if self.has_remote("origin")? {
-            // The remote branch does not exist before the first sync; that is not an error.
-            let refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
-            let mut args = vec!["fetch", "--no-tags"];
-            if !has_local_branch {
-                args.extend(["--depth=1", "origin", refspec.as_str()]);
+            if remote_branch_exists(&self.root, "origin", branch)? {
+                let refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
+                let mut args = vec!["fetch", "--no-tags"];
+                if !has_local_branch {
+                    args.extend(["--depth=1", "origin", refspec.as_str()]);
+                } else {
+                    args.extend(["origin", refspec.as_str()]);
+                }
+                git(&self.root, &args)?;
             } else {
-                args.extend(["origin", refspec.as_str()]);
-            }
-            if git_ok(&self.root, &args)?.is_none() {
+                // The remote branch does not exist before the first sync; that is not an error.
                 log::debug!("origin/{branch} does not exist yet");
             }
         }
@@ -341,16 +343,17 @@ impl Repo {
             if has_local_branch {
                 git(&self.root, &["worktree", "add", &dir_str, branch])?;
             } else if has_remote_branch {
+                let remote_full_ref = format!("refs/remotes/origin/{branch}");
                 git(
                     &self.root,
                     &[
                         "worktree",
                         "add",
-                        "--track",
+                        "--no-track",
                         "-b",
                         branch,
                         &dir_str,
-                        &remote_ref,
+                        &remote_full_ref,
                     ],
                 )?;
             } else {
@@ -502,11 +505,15 @@ impl Worktree {
 
             let shallow = git_ok(&self.dir, &["rev-parse", "--is-shallow-repository"])?
                 .is_some_and(|out| stdout(&out) == "true");
-            let mut fetch = vec!["fetch"];
+            let refspec = format!(
+                "refs/heads/{}:refs/remotes/origin/{}",
+                self.branch, self.branch
+            );
+            let mut fetch = vec!["fetch", "--no-tags"];
             if shallow {
                 fetch.push("--deepen=100");
             }
-            fetch.extend(["origin", self.branch.as_str()]);
+            fetch.extend(["origin", refspec.as_str()]);
             git(&self.dir, &fetch)?;
 
             rebase_onto(&self.dir, &remote_ref, false)?;
@@ -600,6 +607,21 @@ impl LocalSnapshot {
     pub fn dir(&self) -> &Path {
         self.tmp.path()
     }
+}
+
+/// Whether `branch` exists on `remote`, distinguishing a missing ref (exit 2) from transport or
+/// authentication errors.
+fn remote_branch_exists(root: &Path, remote: &str, branch: &str) -> Result<bool> {
+    let spec = format!("refs/heads/{branch}");
+    let args = ["ls-remote", "--refs", "--exit-code", remote, &spec];
+    let out = command(root, &args)
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+    if out.status.code() == Some(MISSING_REF_EXIT_CODE) {
+        return Ok(false);
+    }
+    check(out, &args)?;
+    Ok(true)
 }
 
 /// Tip of `branch` at `url` without cloning anything; `None` when the branch does not exist.
@@ -1655,5 +1677,47 @@ mod tests {
             !wt.is_dirty().unwrap(),
             "ignored files leave the tree clean"
         );
+    }
+
+    #[test]
+    fn push_rebases_after_rejection_in_single_branch_shallow_clone() {
+        let (tmp, repo) = fixture();
+        let wt = repo
+            .ensure_worktree("aggr", Path::new(".aggr/data"))
+            .unwrap();
+        fs::write(wt.dir().join("a"), "a").unwrap();
+        commit_all(wt.dir(), "first");
+        wt.push().unwrap();
+
+        // Simulate GitHub Actions `actions/checkout`: shallow, single-branch clone of `main`.
+        let runner = tmp.path().join("runner");
+        let origin = url::Url::from_file_path(tmp.path().join("origin.git")).unwrap();
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth=1",
+                "--single-branch",
+                origin.as_str(),
+                runner.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let runner_wt = Repo::discover(&runner)
+            .unwrap()
+            .ensure_worktree("aggr", Path::new(".aggr/data"))
+            .unwrap();
+
+        // Advance origin/aggr from the first checkout so runner's push is rejected.
+        fs::write(wt.dir().join("b"), "b").unwrap();
+        commit_all(wt.dir(), "second");
+        wt.push().unwrap();
+
+        fs::write(runner_wt.dir().join("c"), "c").unwrap();
+        commit_all(runner_wt.dir(), "third");
+        assert_eq!(runner_wt.push().unwrap(), PushOutcome::Pushed);
+        assert!(runner_wt.dir().join("b").exists());
+        assert!(runner_wt.dir().join("c").exists());
     }
 }

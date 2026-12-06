@@ -16,6 +16,17 @@ describe('ScrollMemory', () => {
     expect(memory.place('a')).toBe(4);
     expect(memory.place('d')).toBe(5);
   });
+
+  it('bounds remembered history entry scroll positions in LRU order', () => {
+    const memory = new ScrollMemory(3, 2);
+    memory.remember('e1', 10);
+    memory.remember('e2', 20);
+    memory.remember('e1', 15);
+    memory.remember('e3', 30);
+    expect(memory.recall('e2')).toBeUndefined();
+    expect(memory.recall('e1')).toBe(15);
+    expect(memory.recall('e3')).toBe(30);
+  });
 });
 
 describe('newKey', () => {

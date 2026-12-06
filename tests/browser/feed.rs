@@ -73,7 +73,16 @@ async fn feed_row_contracts(client: &Client, fixture: &Fixture) -> Result<()> {
           // The row is one stretched link, so empty row space belongs to the article's own anchor.
           // Modifier and middle clicks are then the browser's, not something script has to forward.
           const rowBox = box(row);
-          const blank = [at(rowBox.left + 2, rowBox.top + 2)];
+          const metaBox = box(row.querySelector('.meta'));
+          const blank = [
+            at(rowBox.left + 2, rowBox.top + 2),
+            at(rowBox.right - 4, rowBox.bottom - 4),
+            at(metaBox.right - 2, metaBox.top + metaBox.height / 2),
+          ];
+          const published = row.querySelector('.published-date');
+          if (published) blank.push(middle(published));
+          const preview = row.querySelector('.preview-media');
+          if (preview && getComputedStyle(preview).display !== 'none') blank.push(middle(preview));
           if (getComputedStyle(rank).display !== 'none') blank.push(middle(rank));
           const category = row.querySelector('.category a'), original = row.querySelector('.u-bookmark-of');
           const reachable = [category, original].every(link => middle(link)?.closest('a') === link);
@@ -89,7 +98,7 @@ async fn feed_row_contracts(client: &Client, fixture: &Fixture) -> Result<()> {
           row.classList.remove('is-selected');
           const describe = node => node ? {tag:node.tagName,classes:node.className,html:node.outerHTML.slice(0,240),box:box(node).toJSON()} : null;
           const diagnostics = {viewport:{width:innerWidth,height:innerHeight,scroll:scrollY,visual:visualViewport?.toJSON?.() ?? {width:visualViewport?.width,height:visualViewport?.height,offsetTop:visualViewport?.offsetTop,offsetLeft:visualViewport?.offsetLeft,scale:visualViewport?.scale}},row:rowBox.toJSON(),blank:blank.map(describe),category:{target:describe(category),hit:describe(middle(category))},original:{target:describe(original),hit:describe(middle(original))},separator:describe(hit)};
-          return {stretched:blank.every(probe => probe === title), reachable, before, after, marker, diagnostics, separator:{outsideLink:!hit?.closest('a'), ...separator}, article:title.href, category:category.href};
+          return {stretched:blank.every(probe => probe === title), reachable, before, after, marker, diagnostics, separator:{outsideLink:hit?.closest('a') !== original, ...separator}, article:title.href, category:category.href};
         "#, vec![]).await?;
         assert_eq!(
             row_actions["stretched"], true,

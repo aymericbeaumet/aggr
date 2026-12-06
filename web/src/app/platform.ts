@@ -82,7 +82,7 @@ export function installKeyboardInset(): void {
 }
 
 const pictureFrame = (image: HTMLImageElement) =>
-  image.closest('.article-picture, .article-lead, .preview-media, .audio-cover, .media-frame');
+  image.closest('.article-picture, .article-lead, .preview-media, .audio-cover, .media-frame, .video-player');
 
 // A picture that arrives after a failure, or fails after arriving, must not keep both marks:
 // the same source is retried whenever a reader comes back to a page that had no network.
@@ -137,19 +137,30 @@ export function markPlatform(): void {
 export function installFeedChrome(signal: AbortSignal): void {
   const header = document.querySelector('.top');
   if (!(header instanceof HTMLElement)) return;
+  const heading = document.querySelector('.listhead');
+  const rootStyle = document.documentElement.style;
+  let lastTop = rootStyle.getPropertyValue('--top-nav-offset');
+  let lastHeading = rootStyle.getPropertyValue('--feed-heading');
   const apply = () => {
     if (signal.aborted) return;
+    // Batch both geometry reads before writing root custom properties to avoid two layouts.
     const height = header.getBoundingClientRect().height;
-    if (height > 0) document.documentElement.style.setProperty('--top-nav-offset', `${height}px`);
-    const heading = document.querySelector('.listhead');
     const block = heading instanceof HTMLElement ? heading.getBoundingClientRect().height : 0;
-    document.documentElement.style.setProperty('--feed-heading', `${block}px`);
+    const nextTop = height > 0 ? `${height}px` : '';
+    const nextHeading = `${block}px`;
+    if (nextTop && nextTop !== lastTop) {
+      lastTop = nextTop;
+      rootStyle.setProperty('--top-nav-offset', nextTop);
+    }
+    if (nextHeading !== lastHeading) {
+      lastHeading = nextHeading;
+      rootStyle.setProperty('--feed-heading', nextHeading);
+    }
   };
   apply();
   if (typeof ResizeObserver === 'undefined') return;
   const observer = new ResizeObserver(apply);
   observer.observe(header);
-  const heading = document.querySelector('.listhead');
   if (heading instanceof HTMLElement) observer.observe(heading);
   signal.addEventListener('abort', () => observer.disconnect(), { once: true });
 }

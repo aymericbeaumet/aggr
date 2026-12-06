@@ -25,7 +25,9 @@ mod scan;
 mod strip;
 
 pub use access::{archive_lookup_url, is_subscription_wall, normalize_subscription_metadata};
-pub use aggregator::normalize_aggregator_metadata;
+pub use aggregator::{
+    is_aggregator_bookkeeping_html, lobsters_comments_only_html, normalize_aggregator_metadata,
+};
 pub use cleanup::normalize_article_body;
 pub(crate) use extract::balanced_json_object;
 pub use extract::{

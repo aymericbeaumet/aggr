@@ -231,6 +231,7 @@ impl ReceiptSlots {
     fn read_slot<T: Serialize + DeserializeOwned>(path: &Path, key: &str) -> Result<T> {
         let receipt = Self::receipt::<T>(path)?;
         ensure!(receipt.key == key, "image cache slot changed");
+        crate::cache::mark_used(path);
         Ok(receipt.value)
     }
 
@@ -292,7 +293,9 @@ impl ReceiptSlots {
         std::fs::create_dir_all(&self.root)?;
         let mut temporary = tempfile::NamedTempFile::new_in(&self.root)?;
         temporary.write_all(&bytes)?;
-        temporary.persist(self.replacement::<T>(key)?)?;
+        let destination = self.replacement::<T>(key)?;
+        temporary.persist(&destination)?;
+        crate::cache::mark_used(&destination);
         Ok(())
     }
 }

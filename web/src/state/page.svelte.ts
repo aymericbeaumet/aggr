@@ -4,6 +4,7 @@ import type { ClientPage } from '@aggr-model/ClientPage';
 export type Shown = {
   model: ClientPage;
   bodyHtml: string;
+  bodyNode?: HTMLElement | null;
   href: string;
 };
 
@@ -16,7 +17,11 @@ class PageState {
   }
 
   get bodyHtml(): string {
-    return this.current?.bodyHtml ?? '';
+    return this.current?.bodyHtml || this.current?.bodyNode?.innerHTML || '';
+  }
+
+  get bodyNode(): HTMLElement | null {
+    return this.current?.bodyNode ?? null;
   }
 
   /** The address the page is shown at, with its query; null on the server. */

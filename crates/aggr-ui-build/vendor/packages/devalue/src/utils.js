@@ -1,5 +1,9 @@
 import { MAX_ARRAY_INDEX, MAX_ARRAY_LEN } from './constants.js';
 
+const name_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$';
+const reserved_names =
+	/^(?:do|if|in|for|int|let|new|try|var|byte|case|char|else|enum|goto|long|this|void|with|await|break|catch|class|const|final|float|short|super|throw|while|yield|delete|double|export|import|native|return|switch|throws|typeof|boolean|default|extends|finally|package|private|abstract|continue|debugger|function|volatile|interface|protected|transient|implements|instanceof|synchronized)$/;
+
 /** @type {Record<string, string>} */
 export const escaped = {
 	'<': '\\u003C',
@@ -27,6 +31,39 @@ export class DevalueError extends Error {
 		this.value = value;
 		this.root = root;
 	}
+}
+
+/**
+ * Marks a Map key on the path being serialized. The key itself is recorded
+ * right after the marker, so nothing is formatted or allocated per entry.
+ */
+export const MAP_KEY = Symbol();
+
+/**
+ * Formats the path recorded on the way to the value being serialized — a
+ * property key, an array index, or `MAP_KEY` followed by a Map key — into
+ * the segments a `DevalueError` joins. Only runs when an error is raised.
+ * @param {any[]} keys
+ * @param {(key: any) => string} format_map_key
+ * @returns {string[]}
+ */
+export function format_path(keys, format_map_key) {
+	/** @type {string[]} */
+	const path = [];
+
+	for (let i = 0; i < keys.length; i += 1) {
+		const segment = keys[i];
+
+		if (segment === MAP_KEY) {
+			path.push(`.get(${format_map_key(keys[++i])})`);
+		} else if (typeof segment === 'number') {
+			path.push(`[${segment}]`);
+		} else {
+			path.push(stringify_key(segment));
+		}
+	}
+
+	return path;
 }
 
 /** @param {any} thing */
@@ -60,63 +97,107 @@ export function is_buffer(thing) {
 	return typeof Buffer !== 'undefined' && Buffer.isBuffer(thing);
 }
 
+/**
+ * Emit an array whose storage is not proportional to its declared length.
+ * Touching and deleting the largest valid index forces dictionary elements
+ * before setting the length; assigning .length on [] can still eagerly allocate.
+ * @param {number} length
+ */
+export function stringify_sparse_array(length) {
+	return `(function(a){a[${MAX_ARRAY_INDEX}]=0;delete a[${MAX_ARRAY_INDEX}];a.length=${length};return a}([]))`;
+}
+
+/** Returns the compact JavaScript identifier at `index`. @param {number} index */
+export function get_name(index) {
+	let name = '';
+
+	do {
+		name = name_chars[index % name_chars.length] + name;
+		index = ~~(index / name_chars.length) - 1;
+	} while (index >= 0);
+
+	return reserved_names.test(name) ? `${name}0` : name;
+}
+
+// characters `stringify_string` always escapes: quote, backslash, `<`, control
+// characters and the line/paragraph separators. Surrogates are only escaped
+// when unpaired, which `isWellFormed` detects natively, so well-formed pairs
+// such as emoji stay on the fast path
+const needs_escape = /["<\\\u0000-\u001f\u2028\u2029]/;
+
+// `String.prototype.isWellFormed` is ES2024 (Node 20, Chrome 111). Where it is
+// missing, any surrogate takes the slow path, which still leaves well-formed
+// pairs untouched since `JSON.stringify` only escapes unpaired surrogates
+const surrogate = /[\ud800-\udfff]/;
+
+/** @type {(str: string) => boolean} */
+const is_well_formed =
+	typeof String.prototype.isWellFormed === 'function'
+		? (str) => str.isWellFormed()
+		: (str) => !surrogate.test(str);
+
+// `JSON.stringify` already emits every escape we need except these three,
+// which it leaves raw: `<` (so output is safe inside a `<script>` tag) and
+// the line/paragraph separators (kept escaped for engines predating ES2019,
+// which rejected them in string literals). It also escapes unpaired
+// surrogates as `\\udXXX`, so the result survives UTF-8 transport
+const json_leaves_raw = /[<\u2028\u2029]/g;
+
+/** @type {Record<string, string>} */
+const raw_escapes = { '<': '\\u003C', '\u2028': '\\u2028', '\u2029': '\\u2029' };
+
 /** @param {string} char */
-function get_escaped_char(char) {
-	switch (char) {
-		case '"':
-			return '\\"';
-		case '<':
-			return '\\u003C';
-		case '\\':
-			return '\\\\';
-		case '\n':
-			return '\\n';
-		case '\r':
-			return '\\r';
-		case '\t':
-			return '\\t';
-		case '\b':
-			return '\\b';
-		case '\f':
-			return '\\f';
-		case '\u2028':
-			return '\\u2028';
-		case '\u2029':
-			return '\\u2029';
-		default:
-			return char < ' ' ? `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}` : '';
-	}
+function escape_raw(char) {
+	return raw_escapes[char];
 }
 
 /** @param {string} str */
 export function stringify_string(str) {
-	let result = '';
-	let last_pos = 0;
-	const len = str.length;
+	// the common case: nothing to escape, no per-character work
+	if (!needs_escape.test(str) && is_well_formed(str)) return `"${str}"`;
 
-	for (let i = 0; i < len; i += 1) {
-		const char = str[i];
-		const replacement = get_escaped_char(char);
-		if (replacement) {
-			result += str.slice(last_pos, i) + replacement;
-			last_pos = i + 1;
-		}
+	return JSON.stringify(str).replace(json_leaves_raw, escape_raw);
+}
+
+// Property names repeat across the values of one call and across calls, so
+// their quoted form is cached. Names come from the data being serialized, so
+// the cache is bounded in both directions: only short names are kept, and the
+// cache is emptied once it holds 1024 of them. Longer names are quoted on
+// every visit, like every other string.
+const MAX_CACHED_KEY_LENGTH = 64;
+
+/** @type {Map<string, string>} */
+const quoted_keys = new Map();
+
+/** @param {string} key */
+export function quote_key(key) {
+	if (key.length > MAX_CACHED_KEY_LENGTH) return stringify_string(key);
+
+	let quoted = quoted_keys.get(key);
+
+	if (quoted === undefined) {
+		if (quoted_keys.size >= 1024) quoted_keys.clear();
+		quoted = stringify_string(key);
+		quoted_keys.set(key, quoted);
 	}
 
-	return `"${last_pos === 0 ? str : result + str.slice(last_pos)}"`;
+	return quoted;
 }
 
 /** @param {Record<string | symbol, any>} object */
 export function enumerable_symbols(object) {
-	return Object.getOwnPropertySymbols(object).filter(
-		(symbol) => Object.getOwnPropertyDescriptor(object, symbol).enumerable
-	);
+	const symbols = Object.getOwnPropertySymbols(object);
+	// Own symbols always have a descriptor; the optional chain only satisfies the lib's
+	// `PropertyDescriptor | undefined` return type.
+	return symbols.length === 0
+		? symbols
+		: symbols.filter((symbol) => Object.getOwnPropertyDescriptor(object, symbol)?.enumerable);
 }
 
 const is_identifier = /^[a-zA-Z_$][a-zA-Z_$0-9]*$/;
 
 /** @param {string} key */
-export function stringify_key(key) {
+function stringify_key(key) {
 	return is_identifier.test(key) ? '.' + key : '[' + JSON.stringify(key) + ']';
 }
 

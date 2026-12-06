@@ -378,6 +378,7 @@ impl Client {
             headers.insert(IF_MODIFIED_SINCE, value);
         }
 
+        let deadline = tokio::time::Instant::now() + self.timeout;
         let mut attempt = 0;
         let mut challenged_origin = None;
         loop {
@@ -392,10 +393,6 @@ impl Client {
                 Ok(response) => return Ok(response),
                 Err(err) if attempt < self.retries && is_transient(&err) => {
                     attempt += 1;
-                    log::debug!(
-                        "{}: retry {attempt} after: {err:#}",
-                        request.url.origin().ascii_serialization()
-                    );
                     let backoff = Duration::from_millis(
                         500 * 2_u64.saturating_pow(attempt.saturating_sub(1)),
                     );
@@ -403,6 +400,21 @@ impl Client {
                         .downcast_ref::<HttpStatus>()
                         .and_then(|status| status.1)
                         .unwrap_or(backoff);
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    // Sleeping past the outer timeout would erase the original status (such as
+                    // 429) behind a generic timeout error and disable origin rate-limit backoff.
+                    if delay >= remaining {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "retry delay exceeded total timeout of {} seconds",
+                                self.timeout.as_secs()
+                            )
+                        });
+                    }
+                    log::debug!(
+                        "{}: retry {attempt} after: {err:#}",
+                        request.url.origin().ascii_serialization()
+                    );
                     tokio::time::sleep(delay).await;
                 }
                 Err(err) => return Err(err),
@@ -1521,5 +1533,32 @@ mod tests {
             start.elapsed() >= Duration::from_millis(30),
             "same host waits"
         );
+    }
+
+    #[tokio::test]
+    async fn retry_after_exceeding_timeout_preserves_429_immediately() {
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/limited");
+                then.status(429).header("retry-after", "120");
+            })
+            .await;
+        let client = Client::new(&FetchConfig {
+            timeout_secs: 2,
+            retries: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let url = Url::parse(&server.url("/limited")).unwrap();
+        let started = Instant::now();
+        let err = client.get(Request::get(&url)).await.unwrap_err();
+        assert_eq!(status_code(&err), Some(429));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must not sleep past the request timeout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(mock.calls_async().await, 1);
     }
 }

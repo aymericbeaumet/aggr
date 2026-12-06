@@ -27,13 +27,14 @@ the article's publication time, falling back to its updated or first-seen time, 
 old article does not make it recent. Setting the window to zero makes past articles eligible for
 compression; future-dated articles remain recent.
 
-Older eligible images are resized to at most 1,600 pixels per axis. Opaque images use JPEG
-quality 72; transparent images use PNG. A replacement is kept only when it is smaller. Animation,
-embedded color profiles and high-bit-depth images keep their masters instead of being flattened;
-they can still be omitted if they do not fit. Small feed previews retain their existing encoding
-unless `site.media_image_format = "progressive-jpeg"` is enabled. That option also publishes eligible
-recent images as progressive JPEGs at quality 85; older copies retain quality 72 and the size bound
-above. See [media configuration](sources.md#progressive-jpeg-publication).
+Older eligible images are resized to at most 1,600 pixels per axis. Opaque images use progressive
+JPEG quality 72; transparent images use PNG. A replacement is kept only when it is smaller.
+Animation, embedded color profiles and high-bit-depth images keep their masters instead of being
+flattened; they can still be omitted if they do not fit. By default
+(`site.media_image_format = "progressive-jpeg"`), eligible recent images and opaque previews also
+publish as progressive JPEGs at quality 85; set `site.media_image_format = "original"` to keep
+lossless WebP renditions and exact recent masters. See
+[media configuration](sources.md#progressive-jpeg-publication).
 
 The budget counts shared content-addressed files once. When media does not fit, aggr leaves it
 out of the generated site and keeps the publisher URL in the article. Feed previews can also be

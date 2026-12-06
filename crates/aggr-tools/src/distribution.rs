@@ -1,85 +1,15 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-const PACKAGES: &[&str] = &["aggr-ui-model", "aggr-ui-build", "aggr-lib", "aggr"];
 const REPOSITORY: &str = "aymericbeaumet/aggr";
 const TAP: &str = "aymericbeaumet/homebrew-tap";
 const PLATFORMS: &[&str] = &["darwin-arm64", "darwin-amd64", "linux-arm64", "linux-amd64"];
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-struct Package {
-    name: String,
-    version: String,
-}
-
-fn targets(metadata: &Value, version: &str, reference: Option<&str>) -> Result<Vec<Package>> {
-    if let Some(reference) = reference {
-        ensure!(
-            reference == format!("v{version}"),
-            "Tag {reference} does not match v{version}"
-        );
-    }
-    let packages = metadata["packages"]
-        .as_array()
-        .context("Cargo metadata has no packages")?;
-    let selected = PACKAGES
-        .iter()
-        .map(|name| {
-            let package = packages
-                .iter()
-                .find(|package| package["name"] == *name)
-                .with_context(|| format!("Missing workspace package {name}"))?;
-            serde_json::from_value::<Package>(package.clone()).context("Reading package version")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        selected
-            .iter()
-            .filter(|package| matches!(package.name.as_str(), "aggr" | "aggr-lib"))
-            .all(|package| package.version == version),
-        "VERSION, aggr and aggr-lib versions must agree"
-    );
-    Ok(selected)
-}
-
-fn registry_contains(package: &Package, body: &str) -> Result<bool> {
-    ensure!(
-        !body.trim().is_empty(),
-        "Empty registry index for {}",
-        package.name
-    );
-    let mut found = false;
-    for line in body.lines() {
-        let row: Value = serde_json::from_str(line).context("Invalid registry index JSON")?;
-        ensure!(
-            row["name"] == package.name && row["vers"].is_string() && row["yanked"].is_boolean(),
-            "Invalid registry index for {}",
-            package.name
-        );
-        if row["vers"] == package.version {
-            ensure!(
-                row["yanked"] == false,
-                "{} {} is yanked; choose a new version before publishing",
-                package.name,
-                package.version
-            );
-            found = true;
-        }
-    }
-    Ok(found)
-}
-
-pub(crate) fn without_credentials(command: &mut Command) -> &mut Command {
-    command
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
-}
 
 fn public_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -87,63 +17,6 @@ fn public_client() -> Result<reqwest::Client> {
         .user_agent(concat!("aggr-tools/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("Creating public release client")
-}
-
-pub async fn publish(args: Vec<String>) -> Result<()> {
-    ensure!(
-        args.iter().all(|arg| arg == "--allow-dirty"),
-        "Publishing accepts only --allow-dirty"
-    );
-    let checkout = crate::root();
-    let metadata = crate::package::workspace_metadata(&checkout)?;
-    let version = std::fs::read_to_string(crate::root().join("VERSION"))?;
-    let reference = (std::env::var("GITHUB_REF_TYPE").as_deref() == Ok("tag"))
-        .then(|| std::env::var("GITHUB_REF_NAME").context("Reading release tag"))
-        .transpose()?;
-    let packages = targets(&metadata, version.trim(), reference.as_deref())?;
-    let client = public_client()?;
-    let mut pending = Vec::new();
-    for package in packages {
-        let name = &package.name;
-        let response = client
-            .get(format!(
-                "https://index.crates.io/{}/{}/{name}",
-                &name[..2],
-                &name[2..4]
-            ))
-            .send()
-            .await?;
-        let exists = if response.status() == reqwest::StatusCode::NOT_FOUND {
-            false
-        } else {
-            response
-                .error_for_status_ref()
-                .with_context(|| format!("Checking {name} in crates.io"))?;
-            registry_contains(&package, &response.text().await?)?
-        };
-        if exists {
-            println!("{} {} already published; skipping", name, package.version);
-        } else {
-            pending.push(package);
-        }
-    }
-    if pending.is_empty() {
-        println!("Nothing to publish; all crate versions already exist in crates.io.");
-        return Ok(());
-    }
-    ensure!(
-        std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-            || std::env::var_os("CARGO_REGISTRY_TOKEN").is_some(),
-        "Add the CARGO_REGISTRY_TOKEN repository Actions secret to publish new crate versions"
-    );
-    let source = crate::package::PackageSource::new(&checkout, &args, &metadata)?;
-    crate::package::verify(&source, &args).await?;
-    let mut command = source.cargo();
-    command.args(["publish", "--locked", "--registry", "crates-io"]);
-    for package in pending {
-        command.args(["-p", &format!("{}@{}", package.name, package.version)]);
-    }
-    crate::command(command.args(args))
 }
 
 fn release_version(tag: &str) -> Result<[u64; 3]> {
@@ -377,6 +250,40 @@ pub async fn homebrew(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+pub fn verify_release(args: Vec<String>) -> Result<()> {
+    ensure!(args.len() <= 1, "Usage: verify-release [BINARY]");
+    let filename = if cfg!(windows) { "aggr.exe" } else { "aggr" };
+    let binary = args.first().map_or_else(
+        || crate::root().join("target/release").join(filename),
+        PathBuf::from,
+    );
+    for args in [&["--help"][..], &["dev", "--help"][..]] {
+        let output = Command::new(&binary)
+            .args(args)
+            .output()
+            .with_context(|| format!("Starting {}", binary.display()))?;
+        ensure!(
+            output.status.success(),
+            "Release help failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let help = String::from_utf8(output.stdout)?;
+        if args[0] == "dev" {
+            for flag in ["--no-watch", "--demo"] {
+                ensure!(help.contains(flag), "Release dev help is missing {flag}");
+            }
+        } else {
+            ensure!(
+                help.lines()
+                    .any(|line| line.split_whitespace().next() == Some("dev")),
+                "Release CLI has no dev command"
+            );
+        }
+    }
+    println!("Release exposes native development, isolated demo, and publication preview.");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,69 +298,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    fn metadata() -> Value {
-        json!({"packages": PACKAGES.iter().map(|name| json!({"name": name, "version": if name.starts_with("aggr-ui-") {"0.1.0"} else {"2.0.0"}})).collect::<Vec<_>>()})
-    }
-
-    #[test]
-    fn publication_orders_prerequisites_and_checks_versions_and_tags() {
-        assert_eq!(
-            targets(&metadata(), "2.0.0", Some("v2.0.0"))
-                .unwrap()
-                .iter()
-                .map(|package| package.name.as_str())
-                .collect::<Vec<_>>(),
-            PACKAGES
-        );
-        assert!(targets(&metadata(), "2.0.1", None).is_err());
-        assert!(targets(&metadata(), "2.0.0", Some("v2.0.1")).is_err());
-        assert!(targets(&json!({"packages": []}), "2.0.0", None).is_err());
-    }
-
-    #[test]
-    fn registry_retries_skip_existing_and_reject_yanked_or_malformed_versions() {
-        let package = Package {
-            name: "aggr-lib".into(),
-            version: "2.0.0".into(),
-        };
-        assert!(
-            registry_contains(
-                &package,
-                r#"{"name":"aggr-lib","vers":"2.0.0","yanked":false}"#
-            )
-            .unwrap()
-        );
-        assert!(
-            !registry_contains(
-                &package,
-                r#"{"name":"aggr-lib","vers":"1.0.0","yanked":false}"#
-            )
-            .unwrap()
-        );
-        for text in [
-            "",
-            "invalid",
-            r#"{"name":"wrong","vers":"2.0.0","yanked":false}"#,
-            r#"{"name":"aggr-lib","vers":"2.0.0","yanked":true}"#,
-            r#"{"name":"aggr-lib","vers":null,"yanked":false}"#,
-        ] {
-            assert!(registry_contains(&package, text).is_err(), "{text}");
-        }
-    }
-
-    #[test]
-    fn preparation_children_cannot_inherit_publication_tokens() {
-        let mut command = Command::new("cargo");
-        without_credentials(&mut command);
-        for name in ["CARGO_REGISTRY_TOKEN", "CARGO_REGISTRIES_CRATES_IO_TOKEN"] {
-            assert!(
-                command
-                    .get_envs()
-                    .any(|(key, value)| key == name && value.is_none())
-            );
-        }
-    }
-
     #[test]
     fn formula_preserves_all_platforms_and_notices() {
         let formula = formula("v2.0.0", &sums()).unwrap();
